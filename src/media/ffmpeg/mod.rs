@@ -8,12 +8,11 @@ use crate::media::pipeline::{
 };
 use crate::system::hardware::{CommandRunner, HardwareInfo};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 mod amf;
 mod cpu;
@@ -995,100 +994,7 @@ pub struct QualityScore {
     pub ssim: Option<f64>,
 }
 
-/// libvmaf graph comparing the encode (input 0, which holds only the encoded
-/// video) against the source video stream that was encoded (input 1). With
-/// unlabeled pads FFmpeg feeds the source's first video stream, which can be
-/// cover art (P2-57).
-fn vmaf_filtergraph(source_video_stream_index: Option<usize>) -> String {
-    format!(
-        "[0:v:0][1:{}]libvmaf",
-        source_video_stream_spec(source_video_stream_index)
-    )
-}
-
 impl QualityScore {
-    /// `source_video_stream_index` is the analyzed stream the encode mapped
-    /// (`MediaMetadata::video_stream_index`).
-    pub fn compute(
-        original: &Path,
-        encoded: &Path,
-        source_video_stream_index: Option<usize>,
-    ) -> Result<Self> {
-        info!("Computing quality metrics for {:?}", encoded);
-
-        let output = Command::new("ffmpeg")
-            .arg("-hide_banner")
-            .arg("-i")
-            .arg(encoded)
-            .arg("-i")
-            .arg(original)
-            .arg("-lavfi")
-            .arg(vmaf_filtergraph(source_video_stream_index))
-            .arg("-f")
-            .arg("null")
-            .arg("-")
-            .output()
-            .map_err(|e| AlchemistError::FFmpeg(format!("Failed to run VMAF: {}", e)))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(AlchemistError::QualityCheckFailed(format!(
-                "VMAF check failed: {}",
-                stderr
-            )));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let vmaf = Self::extract_vmaf_score_json(&stdout)
-            .or_else(|| Self::extract_vmaf_score_text(&stdout))
-            .or_else(|| Self::extract_vmaf_score_text(&stderr))
-            .or_else(|| Self::extract_vmaf_score_json(&stderr));
-
-        if vmaf.is_none() {
-            warn!("Could not extract VMAF score from output");
-        }
-
-        Ok(Self {
-            vmaf,
-            psnr: None,
-            ssim: None,
-        })
-    }
-
-    fn extract_vmaf_score_text(output: &str) -> Option<f64> {
-        for line in output.lines() {
-            if line.contains("VMAF score:") {
-                let parts: Vec<&str> = line.split(':').collect();
-                if parts.len() >= 2 {
-                    return parts[1].trim().parse().ok();
-                }
-            }
-        }
-        None
-    }
-
-    fn extract_vmaf_score_json(output: &str) -> Option<f64> {
-        let trimmed = output.trim();
-        let json_str = if trimmed.starts_with('{') && trimmed.ends_with('}') {
-            trimmed
-        } else {
-            let start = trimmed.find('{')?;
-            let end = trimmed.rfind('}')?;
-            if end <= start {
-                return None;
-            }
-            &trimmed[start..=end]
-        };
-
-        let value: Value = serde_json::from_str(json_str).ok()?;
-        let pooled = value.get("pooled_metrics")?;
-        let vmaf = pooled.get("vmaf")?;
-        vmaf.get("mean")
-            .and_then(|v| v.as_f64())
-            .or_else(|| vmaf.get("harmonic_mean").and_then(|v| v.as_f64()))
-    }
-
     pub fn is_acceptable(&self, min_vmaf: f64) -> bool {
         self.vmaf.map(|v| v >= min_vmaf).unwrap_or(true)
     }
@@ -1726,12 +1632,6 @@ mod tests {
     }
 
     #[test]
-    fn vmaf_compares_against_the_analyzed_video_stream() {
-        assert_eq!(vmaf_filtergraph(Some(1)), "[0:v:0][1:v:1]libvmaf");
-        assert_eq!(vmaf_filtergraph(None), "[0:v:0][1:V:0]libvmaf");
-    }
-
-    #[test]
     fn transcoded_tracks_pin_the_source_channel_count() {
         use crate::media::pipeline::{AudioStreamMetadata, AudioTrackAction, AudioTrackPlan};
         let stream =
@@ -2117,28 +2017,5 @@ mod tests {
             .unwrap_or_else(|err| panic!("failed to detect accelerators: {err}"));
         assert!(accelerators.available.contains("vaapi"));
         assert!(accelerators.available.contains("qsv"));
-    }
-
-    #[test]
-    fn test_vmaf_score_text_parse() {
-        let stderr = "Some log\nVMAF score: 93.2\nMore log";
-        let vmaf = QualityScore::extract_vmaf_score_text(stderr)
-            .unwrap_or_else(|| panic!("expected vmaf score from text output"));
-        assert!((vmaf - 93.2).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_vmaf_score_json_parse() {
-        let json = r#"{
-            "pooled_metrics": {
-                "vmaf": {
-                    "mean": 87.65,
-                    "harmonic_mean": 86.0
-                }
-            }
-        }"#;
-        let vmaf = QualityScore::extract_vmaf_score_json(json)
-            .unwrap_or_else(|| panic!("expected vmaf score from json output"));
-        assert!((vmaf - 87.65).abs() < 0.01);
     }
 }

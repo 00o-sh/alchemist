@@ -604,6 +604,39 @@ pub struct Pipeline {
     cpu_lane: bool,
 }
 
+/// How a segmented encode ended.
+enum SegmentedEncode {
+    Finished(ExecutionResult),
+    /// Stopped early: the file is not getting enough smaller. Holds the
+    /// decision reason.
+    NotSmaller(String),
+}
+
+/// The size a segmented encode is heading for, once that is clearly more than
+/// `size_reduction_threshold` allows.
+///
+/// The parts of a film differ, so early on the projection has to miss the
+/// limit by a wide margin (half as much again), and less as more is encoded.
+/// A size already over the limit is final at any point.
+fn oversize_projection(
+    encoded_bytes: u64,
+    encoded_secs: f64,
+    total_secs: f64,
+    source_bytes: u64,
+    size_reduction_threshold: f64,
+) -> Option<u64> {
+    const MIN_SHARE: f64 = 0.15;
+    if encoded_secs <= 0.0 || total_secs <= 0.0 || source_bytes == 0 {
+        return None;
+    }
+    let share = (encoded_secs / total_secs).min(1.0);
+    let allowed = source_bytes as f64 * (1.0 - size_reduction_threshold);
+    let projected = encoded_bytes as f64 / share;
+    let already_over = encoded_bytes as f64 > allowed;
+    let clearly_over = share >= MIN_SHARE && projected > allowed * (1.5 - 0.5 * share);
+    (already_over || clearly_over).then_some(projected as u64)
+}
+
 struct FinalizeJobContext<'a> {
     output_path: &'a Path,
     temp_output_path: &'a Path,
@@ -1677,7 +1710,9 @@ impl Pipeline {
         plan: &TranscodePlan,
         metadata: &MediaMetadata,
         temp_output_path: &Path,
-    ) -> Result<Option<ExecutionResult>> {
+        // `None`: the encode is kept whatever its size.
+        size_reduction_threshold: Option<f64>,
+    ) -> Result<Option<SegmentedEncode>> {
         let Some((session, segments)) = self
             .prepare_resume_session(job, plan, metadata, Path::new(&job.output_path))
             .await?
@@ -1700,9 +1735,40 @@ impl Pipeline {
             self.update_job_progress(job.id, progress).await;
         }
 
+        let mut encoded_secs = completed_secs;
+        let mut encoded_bytes = segments
+            .iter()
+            .filter(|segment| segment.status == RESUME_SEGMENT_STATUS_COMPLETED)
+            .filter_map(|segment| std::fs::metadata(&segment.temp_path).ok())
+            .map(|file| file.len())
+            .sum::<u64>();
+
         for segment in &pending_segments {
             if self.should_stop_job(job.id).await? {
                 return Err(crate::error::AlchemistError::Cancelled);
+            }
+            if let Some(threshold) = size_reduction_threshold
+                && let Some(projected) = oversize_projection(
+                    encoded_bytes,
+                    encoded_secs,
+                    metadata.duration_secs,
+                    metadata.size_bytes,
+                    threshold,
+                )
+            {
+                let predicted = 1.0 - projected as f64 / metadata.size_bytes as f64;
+                let percent = encoded_secs / metadata.duration_secs * 100.0;
+                let message = format!(
+                    "Stopped at {percent:.0}%: the result would be about {} MB against {} MB for the original.",
+                    projected / 1_048_576,
+                    metadata.size_bytes / 1_048_576
+                );
+                tracing::info!(job_id = job.id, "{message}");
+                self.record_job_log(job.id, "info", &message).await;
+                self.purge_resume_session_state(job.id).await?;
+                return Ok(Some(SegmentedEncode::NotSmaller(format!(
+                    "size_reduction_insufficient|predicted={predicted:.3},threshold={threshold:.3},output_size={projected},stopped_at_percent={percent:.0}"
+                ))));
             }
             // One retry per segment: segment encodes have failed under heavy GPU
             // load (an audio encoder opening late) and passed on a rerun.
@@ -1738,6 +1804,8 @@ impl Pipeline {
                 self.encode_resume_segment(job, plan, metadata, segment)
                     .await?;
             }
+            encoded_secs += segment.duration_secs;
+            encoded_bytes += tokio::fs::metadata(&segment.temp_path).await?.len();
         }
 
         self.db
@@ -1778,10 +1846,10 @@ impl Pipeline {
         )
         .await?;
 
-        Ok(Some(
+        Ok(Some(SegmentedEncode::Finished(
             self.build_execution_result_for_output(job.id, plan, temp_output_path)
                 .await,
-        ))
+        )))
     }
 
     pub async fn enqueue_discovered(&self, discovered: DiscoveredMedia) -> Result<()> {
@@ -2616,10 +2684,28 @@ impl Pipeline {
 
         let encode_started_at = chrono::Utc::now();
         let execution_result = match self
-            .execute_resumable_transcode(&job, &plan, metadata, &temp_output_path)
+            .execute_resumable_transcode(
+                &job,
+                &plan,
+                metadata,
+                &temp_output_path,
+                (!bypass_quality_gates)
+                    .then_some(config_snapshot.transcode.size_reduction_threshold),
+            )
             .await
         {
-            Ok(Some(result)) => Ok(result),
+            Ok(Some(SegmentedEncode::Finished(result))) => Ok(result),
+            Ok(Some(SegmentedEncode::NotSmaller(reason))) => {
+                cleanup_temp_subtitle_output(job.id, &plan).await;
+                self.record_job_decision(job.id, "skip", &reason).await;
+                if let Err(err) = self
+                    .update_job_state(job.id, crate::db::JobState::Skipped)
+                    .await
+                {
+                    tracing::warn!(job_id = job.id, "Failed to update job state: {err}");
+                }
+                return Ok(());
+            }
             Ok(None) => executor.execute(&job, &plan, &analysis).await,
             Err(err) => Err(err),
         };
@@ -3023,6 +3109,57 @@ impl Pipeline {
         }
     }
 
+    /// Why the source must be kept: the streams, the length or the sound of the
+    /// output are not what they should be.
+    async fn replacement_problem(
+        &self,
+        plan: &TranscodePlan,
+        metadata: &MediaMetadata,
+        output_path: &Path,
+    ) -> Option<String> {
+        match crate::media::analyzer::Analyzer::probe_stream_counts(output_path).await {
+            Err(err) => Some(format!("could not probe the output ({err})")),
+            Ok(actual) => match output_replaces_source_problem(plan, metadata, &actual) {
+                Some(problem) => Some(problem),
+                None if actual.audio == 0 => None,
+                None => {
+                    crate::media::picture_check::audio_problem(output_path, metadata.duration_secs)
+                        .await
+                }
+            },
+        }
+    }
+
+    /// Scores the encode against its source, or says why that is not possible.
+    async fn check_picture(
+        &self,
+        input_path: &Path,
+        encoded: &Path,
+        context: &FinalizeJobContext<'_>,
+    ) -> std::result::Result<crate::media::picture_check::PictureScore, String> {
+        if context.plan.filters.iter().any(|step| {
+            matches!(
+                step,
+                FilterStep::Tonemap { .. }
+                    | FilterStep::SubtitleBurn { .. }
+                    | FilterStep::Scale { .. }
+                    | FilterStep::Custom { .. }
+            )
+        }) {
+            return Err("the encode changes the picture on purpose".to_string());
+        }
+        crate::media::picture_check::PictureCheck {
+            source: input_path,
+            source_video_stream_index: context.metadata.video_stream_index,
+            encoded,
+            duration_secs: context.metadata.duration_secs,
+            fps: context.metadata.fps,
+            segment_secs: resume_segment_length_secs() as f64,
+        }
+        .run()
+        .await
+    }
+
     async fn finalize_job(
         &self,
         job: Job,
@@ -3094,42 +3231,49 @@ impl Pipeline {
         }
 
         let mut vmaf_score = None;
+        // Set when the picture check ran without confirming the encode: it may
+        // still be used, but never as the reason to delete the original.
+        let mut picture_unconfirmed: Option<String> = None;
         if !context.bypass_quality_gates && !context.plan.is_remux && config.quality.enable_vmaf {
-            tracing::info!("[Job {}] Phase 2: Computing VMAF quality score...", job_id);
-            let input_clone = input_path.to_path_buf();
-            let output_clone = context.temp_output_path.to_path_buf();
-            let source_video_stream_index = context.metadata.video_stream_index;
-            let vmaf_result = tokio::task::spawn_blocking(move || {
-                crate::media::ffmpeg::QualityScore::compute(
-                    &input_clone,
-                    &output_clone,
-                    source_video_stream_index,
-                )
-            })
-            .await;
+            tracing::info!("[Job {}] Phase 2: Checking the picture...", job_id);
+            match self
+                .check_picture(input_path, context.temp_output_path, &context)
+                .await
+            {
+                Ok(score) => {
+                    let (average, lowest) = (score.average(), score.lowest());
+                    vmaf_score = Some(average);
+                    let summary = format!(
+                        "Picture check: VMAF {average:.1} on average, {lowest:.1} at the lowest, over {} clip(s).",
+                        score.clip_count()
+                    );
+                    tracing::info!(job_id, "{summary}");
+                    self.record_job_log(job_id, "info", &summary).await;
 
-            match vmaf_result {
-                Ok(Ok(score)) => {
-                    vmaf_score = score.vmaf;
-                    if let Some(s) = vmaf_score {
-                        tracing::info!("[Job {}] VMAF Score: {:.2}", job_id, s);
-                        if let Some(threshold) = config.transcode.vmaf_min_score
-                            && s < threshold
-                        {
-                            let _ = std::fs::remove_file(context.temp_output_path);
-                            cleanup_temp_subtitle_output(job_id, context.plan).await;
-                            return Err(crate::error::AlchemistError::QualityCheckFailed(format!(
-                                "VMAF score {:.1} fell below the minimum threshold of {:.1}. The original file has been preserved.",
-                                s, threshold
-                            )));
-                        }
-                        if s < config.quality.min_vmaf_score && config.quality.revert_on_low_quality
-                        {
+                    if let Some(threshold) = config.transcode.vmaf_min_score
+                        && average < threshold
+                    {
+                        let _ = std::fs::remove_file(context.temp_output_path);
+                        cleanup_temp_subtitle_output(job_id, context.plan).await;
+                        return Err(crate::error::AlchemistError::QualityCheckFailed(format!(
+                            "VMAF score {average:.1} fell below the minimum threshold of {threshold:.1}. The original file has been preserved."
+                        )));
+                    }
+                    let failed = if average < config.quality.min_vmaf_score {
+                        Some(("vmaf", average, config.quality.min_vmaf_score))
+                    } else if lowest < config.quality.min_clip_vmaf_score {
+                        Some((
+                            "vmaf_lowest_clip",
+                            lowest,
+                            config.quality.min_clip_vmaf_score,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((metric, score, threshold)) = failed {
+                        if config.quality.revert_on_low_quality {
                             tracing::warn!(
-                                "Job {}: Quality gate failed ({:.2} < {}). Reverting.",
-                                job_id,
-                                s,
-                                config.quality.min_vmaf_score
+                                "Job {job_id}: Quality gate failed ({metric} {score:.2} < {threshold}). Reverting."
                             );
                             let _ = std::fs::remove_file(context.temp_output_path);
                             cleanup_temp_subtitle_output(job_id, context.plan).await;
@@ -3137,8 +3281,7 @@ impl Pipeline {
                                 job_id,
                                 "skip",
                                 &format!(
-                                    "quality_below_threshold|metric=vmaf,score={:.1},threshold={:.1}",
-                                    s, config.quality.min_vmaf_score
+                                    "quality_below_threshold|metric={metric},score={score:.1},threshold={threshold:.1}"
                                 ),
                             )
                             .await;
@@ -3146,13 +3289,16 @@ impl Pipeline {
                                 .await?;
                             return Ok(());
                         }
+                        picture_unconfirmed = Some(format!(
+                            "its picture scored {score:.1}, below the minimum of {threshold:.1}"
+                        ));
                     }
                 }
-                Ok(Err(e)) => {
-                    tracing::warn!("[Job {}] VMAF computation failed: {}", job_id, e);
-                }
-                Err(e) => {
-                    tracing::warn!("[Job {}] VMAF spawn_blocking failed: {}", job_id, e);
+                Err(problem) => {
+                    let message = format!("Picture check not possible: {problem}.");
+                    tracing::warn!(job_id, "{message}");
+                    self.record_job_log(job_id, "warn", &message).await;
+                    picture_unconfirmed = Some(format!("its picture was not checked: {problem}"));
                 }
             }
         }
@@ -3317,15 +3463,13 @@ impl Pipeline {
             // This prevents data loss if the filesystem silently corrupted the output
             // during rename (e.g., stale NFS/SMB mount, full disk), and refuses to
             // delete when the output is missing streams or is the wrong length.
-            let content_check =
-                match crate::media::analyzer::Analyzer::probe_stream_counts(context.output_path)
-                    .await
-                {
-                    Ok(actual) => {
-                        output_replaces_source_problem(context.plan, context.metadata, &actual)
-                    }
-                    Err(err) => Some(format!("could not probe the output ({err})")),
-                };
+            let content_check = match picture_unconfirmed {
+                Some(problem) => Some(problem),
+                None => {
+                    self.replacement_problem(context.plan, context.metadata, context.output_path)
+                        .await
+                }
+            };
             if let Some(problem) = content_check {
                 let message = format!(
                     "Source kept: the output does not match it closely enough to delete the original: {problem}"
@@ -4517,7 +4661,7 @@ mod tests {
             };
 
             let result = pipeline
-                .execute_resumable_transcode(&job, &plan, &analysis.metadata, &temp_output)
+                .execute_resumable_transcode(&job, &plan, &analysis.metadata, &temp_output, None)
                 .await?;
             assert!(result.is_some(), "{label}: resume path not taken");
             let actual =
@@ -5319,6 +5463,227 @@ mod tests {
         Ok(())
     }
 
+    fn cpu_h264_plan(crf: u8) -> TranscodePlan {
+        TranscodePlan {
+            decision: TranscodeDecision::Transcode {
+                reason: "test".to_string(),
+            },
+            is_remux: false,
+            copy_video: false,
+            output_path: None,
+            container: "mkv".to_string(),
+            requested_codec: crate::config::OutputCodec::H264,
+            output_codec: Some(crate::config::OutputCodec::H264),
+            encoder: Some(Encoder::H264X264),
+            backend: Some(EncoderBackend::Cpu),
+            rate_control: Some(RateControl::Crf { value: crf }),
+            encoder_preset: Some("ultrafast".to_string()),
+            threads: 0,
+            audio: AudioStreamPlan::Drop,
+            audio_stream_indices: None,
+            subtitles: SubtitleStreamPlan::Drop,
+            filters: Vec::new(),
+            allow_fallback: true,
+            fallback: None,
+        }
+    }
+
+    fn make_test_video(secs: u32, crf: u8, output: &Path) -> anyhow::Result<()> {
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size=320x180:rate=24:duration={secs}"))
+            .args([
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-crf",
+                &crf.to_string(),
+            ])
+            .args(["-f", "matroska"])
+            .arg(output)
+            .status()?;
+        anyhow::ensure!(status.success(), "ffmpeg failed for {}", output.display());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_encode_heading_for_a_larger_file_is_stopped_early() -> anyhow::Result<()> {
+        if !ffmpeg_ready() {
+            return Ok(());
+        }
+        set_test_resume_segment_length(Some(2));
+        let root =
+            std::env::temp_dir().join(format!("alchemist_early_stop_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root)?;
+        let input = root.join("small.mkv");
+        let output = root.join("small-alchemist.mkv");
+        make_test_video(20, 45, &input)?;
+
+        let db = Arc::new(Db::new(root.join("test.db").to_string_lossy().as_ref()).await?);
+        db.enqueue_job(&input, &output, SystemTime::UNIX_EPOCH)
+            .await?;
+        let job = db
+            .get_job_by_input_path(input.to_string_lossy().as_ref())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing queued job"))?;
+        let pipeline = test_pipeline(db.clone(), false);
+        let analysis = FfmpegAnalyzer.analyze(&input).await?;
+        let plan = cpu_h264_plan(5);
+        let temp_output = temp_output_path_for(&output, job.id);
+
+        let stopped = pipeline
+            .execute_resumable_transcode(&job, &plan, &analysis.metadata, &temp_output, Some(0.3))
+            .await?;
+        let Some(SegmentedEncode::NotSmaller(reason)) = stopped else {
+            panic!("expected an early stop");
+        };
+        assert!(
+            reason.starts_with("size_reduction_insufficient|predicted=-"),
+            "{reason}"
+        );
+        let explanation = crate::explanations::decision_from_legacy("skip", &reason);
+        assert_eq!(explanation.code, "size_reduction_insufficient");
+        assert!(!temp_output.exists());
+        assert!(db.get_resume_session(job.id).await?.is_none());
+        assert!(db.list_resume_segments(job.id).await?.is_empty());
+
+        // The same encode runs to the end when its size does not matter.
+        let finished = pipeline
+            .execute_resumable_transcode(&job, &plan, &analysis.metadata, &temp_output, None)
+            .await?;
+        assert!(matches!(finished, Some(SegmentedEncode::Finished(_))));
+
+        set_test_resume_segment_length(None);
+        drop(pipeline);
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// Finalizes an encode of `encode_crf` with `delete_source` and the picture
+    /// check on. Returns whether the source and the output exist afterwards.
+    async fn finalize_with_picture_check(
+        encode_crf: u8,
+        filters: Vec<FilterStep>,
+    ) -> anyhow::Result<(bool, bool, crate::db::JobState)> {
+        let root =
+            std::env::temp_dir().join(format!("alchemist_picture_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root)?;
+        let input = root.join("film.mkv");
+        let output = root.join("film-alchemist.mkv");
+        make_test_video(40, 8, &input)?;
+
+        let db = Arc::new(Db::new(root.join("test.db").to_string_lossy().as_ref()).await?);
+        sqlx::query("UPDATE file_settings SET delete_source = 1")
+            .execute(&db.pool)
+            .await?;
+        assert!(db.get_file_settings().await?.delete_source);
+        db.enqueue_job(&input, &output, SystemTime::UNIX_EPOCH)
+            .await?;
+        let job = db
+            .get_job_by_input_path(input.to_string_lossy().as_ref())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing queued job"))?;
+        let job_id = job.id;
+        let temp_output = temp_output_path_for(&output, job_id);
+        make_test_video(40, encode_crf, &temp_output)?;
+
+        let pipeline = test_pipeline(db.clone(), false);
+        pipeline.config.write().await.quality.enable_vmaf = true;
+        let analysis = FfmpegAnalyzer.analyze(&input).await?;
+        let plan = TranscodePlan {
+            filters,
+            ..cpu_h264_plan(encode_crf)
+        };
+        let result = pipeline
+            .build_execution_result_for_output(job_id, &plan, &temp_output)
+            .await;
+        pipeline
+            .finalize_job(
+                job,
+                &input,
+                FinalizeJobContext {
+                    execution_result: &result,
+                    output_path: &output,
+                    temp_output_path: &temp_output,
+                    plan: &plan,
+                    bypass_quality_gates: false,
+                    start_time: std::time::Instant::now(),
+                    encode_started_at: chrono::Utc::now(),
+                    attempt_number: 1,
+                    metadata: &analysis.metadata,
+                },
+            )
+            .await?;
+        let state = db
+            .get_job_by_id(job_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing job"))?
+            .status;
+        let found = (input.exists(), output.exists(), state);
+        drop(pipeline);
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(found)
+    }
+
+    #[tokio::test]
+    async fn an_unchecked_picture_never_costs_the_original() -> anyhow::Result<()> {
+        if !ffmpeg_ready() {
+            return Ok(());
+        }
+        // Tone-mapped on purpose, so there is nothing to compare it with.
+        let tonemap = FilterStep::Tonemap {
+            algorithm: crate::config::TonemapAlgorithm::default(),
+            peak: 100.0,
+            desat: 0.2,
+        };
+        assert_eq!(
+            finalize_with_picture_check(24, vec![tonemap]).await?,
+            (true, true, crate::db::JobState::Completed)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_picture_check_decides_what_happens_to_the_original() -> anyhow::Result<()> {
+        if !ffmpeg_ready() || !crate::media::picture_check::can_score().await {
+            eprintln!("skipped: no FFmpeg with libvmaf");
+            return Ok(());
+        }
+        assert_eq!(
+            finalize_with_picture_check(20, Vec::new()).await?,
+            (false, true, crate::db::JobState::Completed),
+            "a good encode replaces the original"
+        );
+        assert_eq!(
+            finalize_with_picture_check(51, Vec::new()).await?,
+            (true, false, crate::db::JobState::Skipped),
+            "a bad encode is thrown away"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn early_stop_needs_a_clear_miss() {
+        let gb = 1_000_000_000u64;
+        let project =
+            |bytes: u64, secs: f64| oversize_projection(bytes, secs, 6000.0, 10 * gb, 0.3);
+        // Heading for 84% larger: stopped at the second 10-minute segment.
+        assert_eq!(project(3_680_000_000, 1200.0), Some(18_400_000_000));
+        // One segment says too little, unless the limit is already passed.
+        assert_eq!(project(1_840_000_000, 600.0), None);
+        assert_eq!(project(7_100_000_000, 600.0), Some(71_000_000_000));
+        // Heading for 10% too much: could still turn, until most of it is done.
+        assert_eq!(project(1_540_000_000, 1200.0), None);
+        assert!(project(7 * gb, 5400.0).is_some());
+        // On course.
+        assert_eq!(project(3 * gb, 3000.0), None);
+        assert_eq!(oversize_projection(gb, 600.0, 0.0, 10 * gb, 0.3), None);
+        assert_eq!(oversize_projection(gb, 600.0, 6000.0, 0, 0.3), None);
+    }
+
     /// The analysis pass lists up to 100 jobs and works through them for
     /// minutes. A job cancelled meanwhile must not go back into the queue.
     #[tokio::test]
@@ -6041,7 +6406,7 @@ mod tests {
 
         let temp_output = temp_output_path_for(&output, job.id);
         let result = pipeline
-            .execute_resumable_transcode(&job, &plan, &analysis.metadata, &temp_output)
+            .execute_resumable_transcode(&job, &plan, &analysis.metadata, &temp_output, None)
             .await?;
         assert!(result.is_some());
         assert!(temp_output.exists());

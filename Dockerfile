@@ -59,6 +59,10 @@ RUN apt-get update && \
     fi \
     && rm -rf /var/lib/apt/lists/*
 
+# jellyfin-ffmpeg has no libvmaf, so the picture check ([quality] enable_vmaf)
+# scores with this one. It never encodes.
+COPY --from=mwader/static-ffmpeg:9.1-1@sha256:52d9dd0ea1d6521e6205634f27bb187860b1c5a4bb8f7f1279aded27184ae138 /ffmpeg /usr/local/bin/ffmpeg-vmaf
+
 # Install FFmpeg via jellyfin-ffmpeg.
 # Generic static builds (e.g. johnvansickle) ship WITHOUT the hardware encoders
 # (no --enable-vaapi/--enable-libvpl/--enable-nvenc), so VAAPI/QSV/NVENC probes fail

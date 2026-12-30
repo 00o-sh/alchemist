@@ -928,8 +928,16 @@ impl ScheduleWindowConfig {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct QualityConfig {
     pub enable_vmaf: bool,
+    /// Lowest acceptable average over the clips that are scored.
     pub min_vmaf_score: f64,
+    /// Lowest acceptable score of any single clip.
+    #[serde(default = "default_min_clip_vmaf_score")]
+    pub min_clip_vmaf_score: f64,
     pub revert_on_low_quality: bool,
+}
+
+fn default_min_clip_vmaf_score() -> f64 {
+    80.0
 }
 
 impl Default for QualityConfig {
@@ -937,6 +945,7 @@ impl Default for QualityConfig {
         Self {
             enable_vmaf: false,
             min_vmaf_score: 90.0,
+            min_clip_vmaf_score: default_min_clip_vmaf_score(),
             revert_on_low_quality: true,
         }
     }
@@ -1334,6 +1343,12 @@ impl Config {
         }
 
         // Validate VMAF threshold
+        if !(0.0..=100.0).contains(&self.quality.min_clip_vmaf_score) {
+            anyhow::bail!(
+                "min_clip_vmaf_score must be between 0.0 and 100.0, got {}",
+                self.quality.min_clip_vmaf_score
+            );
+        }
         if self.quality.min_vmaf_score < 0.0 || self.quality.min_vmaf_score > 100.0 {
             anyhow::bail!(
                 "min_vmaf_score must be between 0.0 and 100.0, got {}",

@@ -10,6 +10,7 @@ interface SettingsBundleResponse {
         quality: {
             enable_vmaf: boolean;
             min_vmaf_score: number;
+            min_clip_vmaf_score: number;
             revert_on_low_quality: boolean;
         };
         [key: string]: unknown;
@@ -89,8 +90,8 @@ export default function QualitySettings() {
                 <h3 className="text-sm font-semibold text-helios-ink">Quality check</h3>
                 <div className="divide-y divide-helios-line/80">
                     <ToggleRow
-                        title="Measure VMAF"
-                        body={<>Score each encode after it finishes. <a href="/help/quality" className="text-helios-solar hover:underline">How quality checks work</a></>}
+                        title="Check the picture"
+                        body={<>Compare a few clips of each encode with the source (VMAF). <a href="/help/quality" className="text-helios-solar hover:underline">How quality checks work</a></>}
                         checked={quality.enable_vmaf}
                         onChange={(checked) => setQuality({ enable_vmaf: checked })}
                     />
@@ -101,19 +102,24 @@ export default function QualitySettings() {
                         onChange={(checked) => setQuality({ revert_on_low_quality: checked })}
                     />
                 </div>
-                <div className="space-y-1.5">
-                    <label htmlFor="quality-min-vmaf" className="block text-sm text-helios-slate">Minimum VMAF score</label>
-                    <input
-                        id="quality-min-vmaf"
-                        type="number"
-                        min="0"
-                        max="100"
-                        step="0.5"
-                        value={quality.min_vmaf_score}
-                        onChange={(e) => setQuality({ min_vmaf_score: parseFloat(e.target.value) || 0 })}
-                        className="w-full max-w-[10rem] rounded-md border border-helios-line bg-helios-main px-3 py-2 text-sm text-helios-ink outline-none focus:border-helios-solar"
-                    />
-                </div>
+                {([
+                    ["quality-min-vmaf", "Minimum average score", "min_vmaf_score"],
+                    ["quality-min-clip-vmaf", "Minimum score of any clip", "min_clip_vmaf_score"],
+                ] as const).map(([id, label, key]) => (
+                    <div key={id} className="space-y-1.5">
+                        <label htmlFor={id} className="block text-sm text-helios-slate">{label}</label>
+                        <input
+                            id={id}
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="0.5"
+                            value={quality[key] ?? ""}
+                            onChange={(e) => setQuality({ [key]: parseFloat(e.target.value) || 0 })}
+                            className="w-full max-w-[10rem] rounded-md border border-helios-line bg-helios-main px-3 py-2 text-sm text-helios-ink outline-none focus:border-helios-solar"
+                        />
+                    </div>
+                ))}
             </section>
 
             <div className="flex justify-end border-t border-helios-line/80 pt-4">

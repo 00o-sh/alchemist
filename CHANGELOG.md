@@ -15,6 +15,21 @@ All notable changes to this project will be documented in this file.
   the kernel, so it needs no extra tools or container privileges, and other
   containers' GPU work is not counted.
 
+- **Early stop.** An encode that is clearly not getting small enough is
+  stopped after the first segments instead of running to the end and being
+  thrown away.
+- **Picture check on clips.** `[quality] enable_vmaf` scores up to five
+  10-second clips instead of the whole film, lined up with the source frame by
+  frame. `min_clip_vmaf_score` (80) sets the lowest score for any one clip.
+
+### Changed
+
+- With the picture check on, `delete_source` deletes the original only after a
+  passing score. A check that could not run used to count as passed. That was
+  always the case in the Docker image, whose FFmpeg has no libvmaf; the image
+  now includes one that does, used only for scoring.
+- `delete_source` also decodes the new file's audio before the original goes.
+
 ### Fixed
 
 - Progress moves steadily through long files. It used to stand still for a
