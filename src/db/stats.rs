@@ -5,6 +5,39 @@ use super::Db;
 use super::timed_query;
 use super::types::*;
 
+/// Total encoder seconds left for `remaining` (work, share still to do), going
+/// by `samples` of finished encodes (work, seconds). Files whose work is
+/// unknown count as an average one.
+fn estimate_queue_seconds(
+    remaining: &[(Option<f64>, f64)],
+    samples: &[(Option<f64>, f64)],
+) -> Option<f64> {
+    if remaining.is_empty() || samples.is_empty() {
+        return None;
+    }
+    let average_seconds =
+        samples.iter().map(|(_, seconds)| seconds).sum::<f64>() / samples.len() as f64;
+    let measured: Vec<(f64, f64)> = samples
+        .iter()
+        .filter_map(|&(work, seconds)| work.filter(|work| *work > 0.0).map(|work| (work, seconds)))
+        .collect();
+    let sampled_work: f64 = measured.iter().map(|(work, _)| work).sum();
+    let seconds_per_work = (sampled_work > 0.0)
+        .then(|| measured.iter().map(|(_, seconds)| seconds).sum::<f64>() / sampled_work);
+    Some(
+        remaining
+            .iter()
+            .map(|&(work, share)| {
+                let whole = match (work.filter(|work| *work > 0.0), seconds_per_work) {
+                    (Some(work), Some(rate)) => work * rate,
+                    _ => average_seconds,
+                };
+                whole * share
+            })
+            .sum(),
+    )
+}
+
 impl Db {
     pub async fn get_status_counts(&self) -> Result<Vec<(String, i64)>> {
         let pool = &self.pool;
@@ -50,8 +83,9 @@ impl Db {
 
     /// Save encode statistics
     pub async fn save_encode_stats(&self, stats: EncodeStatsInput) -> Result<()> {
-        let result = sqlx::query(
-            "INSERT INTO encode_stats
+        let result = super::retry_while_busy(|| {
+            sqlx::query(
+                "INSERT INTO encode_stats
              (job_id, input_size_bytes, output_size_bytes, compression_ratio,
               encode_time_seconds, encode_speed, avg_bitrate_kbps, vmaf_score, output_codec)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -64,17 +98,18 @@ impl Db {
              avg_bitrate_kbps = excluded.avg_bitrate_kbps,
              vmaf_score = excluded.vmaf_score,
              output_codec = excluded.output_codec",
-        )
-        .bind(stats.job_id)
-        .bind(stats.input_size as i64)
-        .bind(stats.output_size as i64)
-        .bind(stats.compression_ratio)
-        .bind(stats.encode_time)
-        .bind(stats.encode_speed)
-        .bind(stats.avg_bitrate)
-        .bind(stats.vmaf_score)
-        .bind(stats.output_codec)
-        .execute(&self.pool)
+            )
+            .bind(stats.job_id)
+            .bind(stats.input_size as i64)
+            .bind(stats.output_size as i64)
+            .bind(stats.compression_ratio)
+            .bind(stats.encode_time)
+            .bind(stats.encode_speed)
+            .bind(stats.avg_bitrate)
+            .bind(stats.vmaf_score)
+            .bind(stats.output_codec.clone())
+            .execute(&self.pool)
+        })
         .await?;
 
         if result.rows_affected() == 0 {
@@ -173,38 +208,43 @@ impl Db {
     ) -> Result<QueueEtaEstimate> {
         let pool = &self.pool;
         timed_query("get_queue_eta_estimate", || async {
-            let remaining_jobs: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)
-                 FROM jobs
-                 WHERE archived = 0
-                   AND status IN ('queued', 'analyzing', 'encoding', 'remuxing', 'resuming')",
-            )
-            .fetch_one(pool)
+            // A job's work is its pixel count: a 4K film takes several times as
+            // long as an HD one, so counting files alone is far off.
+            const WORK: &str = "json_extract(j.input_metadata_json, '$.width')
+                * json_extract(j.input_metadata_json, '$.height')
+                * json_extract(j.input_metadata_json, '$.fps')
+                * json_extract(j.input_metadata_json, '$.duration_secs')";
+
+            let remaining: Vec<(Option<f64>, f64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT CAST({WORK} AS REAL),
+                        CASE WHEN j.status IN ('encoding', 'remuxing')
+                             THEN 1.0 - MIN(MAX(COALESCE(j.progress, 0), 0), 100) / 100.0
+                             ELSE 1.0 END
+                 FROM jobs j
+                 WHERE j.archived = 0
+                   AND j.status IN ('queued', 'analyzing', 'encoding', 'remuxing', 'resuming')"
+            )))
+            .fetch_all(pool)
             .await?;
 
-            let sample = sqlx::query(
-                "SELECT COUNT(*) AS sample_size, AVG(encode_time_seconds) AS avg_seconds
-                 FROM (
-                    SELECT encode_time_seconds
-                    FROM encode_stats
-                    WHERE encode_time_seconds > 0
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                 )",
-            )
+            let samples: Vec<(Option<f64>, f64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT CAST({WORK} AS REAL), e.encode_time_seconds
+                 FROM encode_stats e
+                 JOIN jobs j ON j.id = e.job_id
+                 WHERE e.encode_time_seconds > 0
+                 ORDER BY e.created_at DESC
+                 LIMIT ?"
+            )))
             .bind(sample_limit.max(1))
-            .fetch_one(pool)
+            .fetch_all(pool)
             .await?;
 
-            let sample_size: i64 = sample.get("sample_size");
-            let avg_seconds: Option<f64> = sample.try_get("avg_seconds")?;
-            let est_seconds_remaining = match (remaining_jobs, sample_size, avg_seconds) {
-                (remaining, samples, Some(avg)) if remaining > 0 && samples > 0 && avg > 0.0 => {
-                    let concurrency = concurrent_limit.max(1) as f64;
-                    Some(((remaining as f64 * avg) / concurrency).ceil() as i64)
-                }
-                _ => None,
-            };
+            let remaining_jobs = remaining.len() as i64;
+            let sample_size = samples.len() as i64;
+            let est_seconds_remaining = estimate_queue_seconds(&remaining, &samples)
+                // The last job cannot be shared between two workers.
+                .map(|total| total / concurrent_limit.clamp(1, remaining.len().max(1)) as f64)
+                .map(|seconds| seconds.ceil() as i64);
 
             Ok(QueueEtaEstimate {
                 remaining_jobs,
@@ -791,6 +831,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_encode_result_is_saved_after_a_long_lock() -> anyhow::Result<()> {
+        let db_path =
+            std::env::temp_dir().join(format!("alchemist_busy_{}.db", rand::random::<u64>()));
+        let db = Db::new(db_path.to_string_lossy().as_ref()).await?;
+        db.enqueue_job(
+            Path::new("/tmp/busy.mkv"),
+            Path::new("/tmp/busy.out.mkv"),
+            SystemTime::UNIX_EPOCH,
+        )
+        .await?;
+
+        // Another writer holds the database for longer than busy_timeout (5 s).
+        let mut writer = db.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await?;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
+            sqlx::query("COMMIT").execute(&mut *writer).await
+        });
+        db.save_encode_stats(EncodeStatsInput {
+            job_id: 1,
+            input_size: 1000,
+            output_size: 500,
+            compression_ratio: 0.5,
+            encode_time: 1.0,
+            encode_speed: 1.0,
+            avg_bitrate: 1000.0,
+            vmaf_score: None,
+            output_codec: None,
+        })
+        .await?;
+        release.await??;
+
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
+        Ok(())
+    }
+
+    #[test]
+    fn queue_estimate_weighs_files_by_size_and_progress() {
+        // An HD film took 10 minutes; a 4K one has four times the pixels.
+        let samples = [(Some(1.0), 600.0)];
+        let queue = [(Some(4.0), 1.0), (Some(1.0), 0.25), (None, 1.0)];
+        assert_eq!(
+            estimate_queue_seconds(&queue, &samples),
+            Some(2400.0 + 150.0 + 600.0)
+        );
+        // Without sizes, every file counts the same.
+        assert_eq!(
+            estimate_queue_seconds(&queue, &[(None, 600.0)]),
+            Some(600.0 + 150.0 + 600.0)
+        );
+        assert_eq!(estimate_queue_seconds(&queue, &[]), None);
+        assert_eq!(estimate_queue_seconds(&[], &samples), None);
+    }
+
+    #[tokio::test]
     async fn queue_eta_uses_recent_encode_samples_and_concurrency()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut db_path = std::env::temp_dir();
@@ -831,6 +927,19 @@ mod tests {
         assert_eq!(estimate.remaining_jobs, 3);
         assert_eq!(estimate.sample_size, 2);
         assert_eq!(estimate.est_seconds_remaining, Some(45));
+
+        // With known sizes: 10 s per unit of work, and one job is four units.
+        for (index, height) in [(0, 200), (1, 400), (2, 800), (3, 200), (4, 200)] {
+            sqlx::query("UPDATE jobs SET input_metadata_json = ? WHERE input_path = ?")
+                .bind(format!(
+                    r#"{{"width":100,"height":{height},"fps":24.0,"duration_secs":60.0}}"#
+                ))
+                .bind(format!("/tmp/eta-{index}.mkv"))
+                .execute(&db.pool)
+                .await?;
+        }
+        let estimate = db.get_queue_eta_estimate(2, 20).await?;
+        assert_eq!(estimate.est_seconds_remaining, Some(60));
 
         drop(db);
         let _ = std::fs::remove_file(db_path);

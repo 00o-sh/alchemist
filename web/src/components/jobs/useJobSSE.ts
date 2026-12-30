@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { MutableRefObject, Dispatch, SetStateAction } from "react";
-import type { Job, JobDetail } from "./types";
+import type { EncodeBaseline, Job, JobDetail } from "./types";
 
 interface UseJobSSEOptions {
     setJobs: Dispatch<SetStateAction<Job[]>>;
@@ -8,7 +8,7 @@ interface UseJobSSEOptions {
     fetchJobsRef: MutableRefObject<() => Promise<void>>;
     focusedJobIdRef: MutableRefObject<number | null>;
     refreshFocusedJobRef: MutableRefObject<() => Promise<void>>;
-    encodeStartTimes: MutableRefObject<Map<number, number>>;
+    encodeStartTimes: MutableRefObject<Map<number, EncodeBaseline>>;
     /** Whether a row with the given status belongs in the current view
      *  (UX-14). Rows that transition out are dropped immediately instead
      *  of lingering until the throttled refetch. */
@@ -74,7 +74,7 @@ export function useJobSSE({
                     };
                     const terminalStatuses = ["completed", "failed", "cancelled", "skipped"];
                     if (status === "encoding") {
-                        encodeStartTimes.current.set(job_id, Date.now());
+                        encodeStartTimes.current.set(job_id, { atMs: Date.now(), progress: 0, latest: 0 });
                     } else if (terminalStatuses.includes(status)) {
                         encodeStartTimes.current.delete(job_id);
                     }

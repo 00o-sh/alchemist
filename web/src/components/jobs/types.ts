@@ -255,3 +255,11 @@ export function jobDetailEmptyState(status: string): { title: string; detail: st
             };
     }
 }
+
+/** When this page first saw a job encoding, and how far along it was. */
+export interface EncodeBaseline {
+    atMs: number;
+    progress: number;
+    /** The last progress seen, to notice jumps. */
+    latest: number;
+}

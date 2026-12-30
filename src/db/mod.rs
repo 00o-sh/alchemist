@@ -78,6 +78,36 @@ pub struct Db {
     pub(crate) notification_target_flags: std::sync::Arc<NotificationTargetSchemaFlags>,
 }
 
+/// Whether SQLite refused a statement because another writer held the database.
+fn is_busy(err: &sqlx::Error) -> bool {
+    // SQLITE_BUSY (5) and SQLITE_LOCKED (6), with their extended codes.
+    err.as_database_error()
+        .and_then(|err| err.code())
+        .and_then(|code| code.parse::<i64>().ok())
+        .is_some_and(|code| matches!(code & 0xff, 5 | 6))
+}
+
+/// Runs a write that must not be lost, again for up to about a minute while the
+/// database is busy. `busy_timeout` alone gave up after 5 s, which threw away
+/// a finished encode whose result could not be saved.
+pub(crate) async fn retry_while_busy<T, F, Fut>(mut write: F) -> std::result::Result<T, sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<T, sqlx::Error>>,
+{
+    const DELAYS_MS: [u64; 7] = [100, 500, 1_000, 2_000, 5_000, 10_000, 10_000];
+    for delay in DELAYS_MS {
+        match write().await {
+            Err(err) if is_busy(&err) => {
+                tracing::warn!("Database is busy; trying again in {delay} ms");
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            result => return result,
+        }
+    }
+    write().await
+}
+
 impl Db {
     pub async fn new(db_path: &str) -> Result<Self> {
         let start = std::time::Instant::now();
