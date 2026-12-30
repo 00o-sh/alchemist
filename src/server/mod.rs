@@ -1582,12 +1582,15 @@ mod port_tests {
                 user_specified: false,
                 max_attempts: 2,
             };
-            let (_listener, bound_addr) = bind_server_listener(selection).await?;
+            // Another test can take the port once the probe lets go of it.
+            let Ok((_listener, bound_addr)) = bind_server_listener(selection).await else {
+                continue;
+            };
             assert_eq!(bound_addr.port(), next_port);
             return Ok(());
         }
 
-        panic!("could not find two adjacent available ports for fallback test");
+        panic!("the next free port was never used in 50 tries");
     }
 
     #[tokio::test]
