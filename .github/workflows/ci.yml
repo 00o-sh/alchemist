@@ -8,11 +8,9 @@ on:
       - '**.md'
       - 'docs/**'
       - '.github/ISSUE_TEMPLATE/**'
+  # Every pull request, docs included: a required check that never starts
+  # blocks the merge.
   pull_request:
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.github/ISSUE_TEMPLATE/**'
   workflow_dispatch:
 
 concurrency:
@@ -238,3 +236,20 @@ jobs:
           name: e2e-reliability-artifacts
           path: web-e2e/test-results/
           retention-days: 3
+
+  # The one check the merge rule requires, whatever the jobs above are called.
+  passed:
+    name: ci / passed
+    if: always()
+    needs: [rust-check, rust-test, frontend-check, e2e-reliability]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to have succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ] || exit 1
+          done

@@ -1,0 +1,13 @@
+name: Renovate Config
+
+# Keeps a malformed renovate.json from silently stopping Renovate.
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  renovate-config:
+    permissions:
+      contents: read
+    uses: unabandoned/.github/.github/workflows/reusable-renovate-config.yml@7678afc9110469bbd2d512061a1c99c0dc9b808d # v1.4.15
