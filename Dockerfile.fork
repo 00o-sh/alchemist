@@ -1,0 +1,118 @@
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#
+# Fork image, following home-operations/containers: rootless as nobody:nogroup
+# (65534), one config volume at /config, catatonit as init, one process, runs
+# with a read-only root filesystem given a writable /tmp. There is no
+# PUID/PGID: run it as another user with `--user`. The original project's
+# Dockerfile is left as it is, so taking its updates stays simple.
+
+# The pages are the same on every architecture, so they build natively.
+FROM --platform=$BUILDPLATFORM oven/bun:1@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS frontend-builder
+WORKDIR /app/web
+COPY web/package.json web/bun.lock* ./
+RUN bun install --frozen-lockfile
+COPY web/ .
+# The in-app documentation (/docs) is rendered from the repository's markdown.
+COPY docs/ /app/docs/
+RUN bun run build
+
+FROM rust:1-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS chef
+WORKDIR /app
+RUN cargo install cargo-chef --locked
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --locked --release --recipe-path recipe.json
+COPY . .
+# rust-embed picks the built pages up from here.
+COPY --from=frontend-builder /app/web/dist ./web/dist
+RUN cargo build --locked --release
+
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+LABEL org.opencontainers.image.source="https://github.com/00o-sh/alchemist" \
+      org.opencontainers.image.description="Alchemist, the 00o-sh fork: self-hosted media transcoding" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN set -e; \
+    sed -i 's/main/main contrib non-free non-free-firmware/g' /etc/apt/sources.list.d/debian.sources; \
+    apt-get update; \
+    apt-get upgrade -y; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates \
+      catatonit \
+      libsqlite3-0 \
+      libva-drm2 \
+      libva2 \
+      va-driver-all \
+      vainfo \
+      wget; \
+    if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+      apt-get install -y --no-install-recommends \
+        i965-va-driver \
+        intel-media-va-driver-non-free; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*
+
+# jellyfin-ffmpeg has no libvmaf, so the picture check ([quality] enable_vmaf)
+# scores with this one. It never encodes.
+COPY --from=mwader/static-ffmpeg:9.1-1@sha256:52d9dd0ea1d6521e6205634f27bb187860b1c5a4bb8f7f1279aded27184ae138 /ffmpeg /usr/local/bin/ffmpeg-vmaf
+
+# Install FFmpeg via jellyfin-ffmpeg.
+# Generic static builds (e.g. johnvansickle) ship WITHOUT the hardware encoders
+# (no --enable-vaapi/--enable-libvpl/--enable-nvenc), so VAAPI/QSV/NVENC probes fail
+# with "Unknown encoder" and every GPU silently falls back to CPU. jellyfin-ffmpeg
+# bundles the Intel (VAAPI + QSV via oneVPL), AMD (VAAPI), and NVIDIA (NVENC) encoders
+# plus the matching runtime, so /dev/dri passthrough works. Pinned + checksum-verified.
+RUN set -e; \
+    JF_VERSION="8.1.3-2"; \
+    ARCH=$(dpkg --print-architecture); \
+    if [ "$ARCH" = "amd64" ]; then \
+      DEB="jellyfin-ffmpeg8_${JF_VERSION}-trixie_amd64.deb"; \
+      SHA256="82bd7422530740af738891c54b548eadf9bb572ff875976eddbe231e6f02482b"; \
+    elif [ "$ARCH" = "arm64" ]; then \
+      DEB="jellyfin-ffmpeg8_${JF_VERSION}-trixie_arm64.deb"; \
+      SHA256="21e7f67d3fe70b4c757f8c5064f1317e2580a08b3b84460b7a79af0a99c1095f"; \
+    else \
+      echo "Unsupported architecture: $ARCH" >&2; \
+      exit 1; \
+    fi; \
+    wget -O "$DEB" "https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v${JF_VERSION}/${DEB}"; \
+    echo "${SHA256}  ${DEB}" | sha256sum -c -; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends "./${DEB}"; \
+    rm -f "$DEB"; \
+    rm -rf /var/lib/apt/lists/*; \
+    ln -sf /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/local/bin/ffmpeg; \
+    ln -sf /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/ffprobe; \
+    /usr/local/bin/ffmpeg -hide_banner -version > /dev/null; \
+    /usr/local/bin/ffprobe -hide_banner -version > /dev/null; \
+    /usr/local/bin/ffmpeg -hide_banner -version | head -n 1
+
+COPY --from=builder /app/target/release/alchemist /usr/local/bin/alchemist
+
+RUN mkdir -p /config && chown nobody:nogroup /config
+
+# Do not set LIBVA_DRIVER_NAME here: the driver is detected. Override it with
+# `-e LIBVA_DRIVER_NAME=iHD` where detection picks the wrong one.
+ENV ALCHEMIST_CONFIG_PATH=/config/config.toml \
+    ALCHEMIST_DATA_DIR=/config \
+    HOME=/config \
+    RUST_LOG=info
+
+USER nobody:nogroup
+WORKDIR /config
+VOLUME ["/config"]
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD wget -qO- "http://127.0.0.1:${ALCHEMIST_SERVER_PORT:-3000}/api/health" >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/bin/catatonit", "--"]
+CMD ["alchemist"]
