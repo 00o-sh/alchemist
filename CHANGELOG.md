@@ -10,6 +10,11 @@ All notable changes to this project will be documented in this file.
   and folders that Alchemist leaves alone: scans and the watcher ignore them,
   the queue refuses them, and anything already queued is skipped.
 
+- **GPU usage for Intel and AMD on Linux.** The dashboard shows how busy the
+  GPU is and how much of its memory Alchemist's encodes use. It is read from
+  the kernel, so it needs no extra tools or container privileges, and other
+  containers' GPU work is not counted.
+
 ### Fixed
 
 - 8-bit AV1 files are no longer re-encoded to AV1.

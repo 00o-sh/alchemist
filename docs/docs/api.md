@@ -324,7 +324,11 @@ cache before a background refresh updates runtime state.
 Full logs from the startup hardware probe.
 
 ### `GET /api/v1/system/resources`
-Live resource usage: CPU, Memory, GPU utilization, and uptime.
+Live resource usage: CPU, memory, GPU and uptime. `gpu_utilization` is the busiest
+engine group in percent. GPU figures come from `nvidia-smi`, or on Linux from the
+Intel and AMD kernel drivers, where they cover only processes Alchemist can see
+(in a container, its own encodes). `gpu_memory_percent` is null where the driver
+does not publish the card's memory size; `gpu_memory_used_mb` is still set.
 
 ### `GET /api/v1/system/update`
 Return update metadata for the configured channel (`stable`,
