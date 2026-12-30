@@ -25,7 +25,7 @@ jobs:
           components: clippy, rustfmt
 
       # Install Shear to find unused dependencies
-      - uses: cargo-bins/cargo-binstall@6328ca0e092d9347e73daa0e07bbf883a3e6e39e # main
+      - uses: cargo-bins/cargo-binstall@11a3662da976b2da0eb034ba331361d186b2b9f7 # main
       - run: cargo binstall --no-confirm --force cargo-shear
 
       # Make sure u guys don't write bad code
