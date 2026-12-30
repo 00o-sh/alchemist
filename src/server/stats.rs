@@ -64,7 +64,8 @@ pub(crate) async fn stats_handler(State(state): State<Arc<AppState>>) -> impl In
             "completed": stats.completed,
             "active": stats.active,
             "failed": stats.failed,
-            "concurrent_limit": stats.concurrent_limit
+            "concurrent_limit": stats.concurrent_limit,
+            "stages": state.agent.stage_counts()
         }))
         .into_response(),
         Err(err) => config_read_error_response("load job stats", &err),

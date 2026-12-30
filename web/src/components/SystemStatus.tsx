@@ -83,8 +83,8 @@ export default function SystemStatus() {
     }
 
     const isActive = stats.active > 0;
-    const isFull = stats.active >= stats.concurrent_limit;
-    const percentage = Math.min((stats.active / stats.concurrent_limit) * 100, 100);
+    const isFull = stats.stages.encoding >= stats.concurrent_limit;
+    const percentage = Math.min((stats.stages.encoding / stats.concurrent_limit) * 100, 100);
 
     return (
         <MotionConfig reducedMotion="user">
@@ -95,7 +95,7 @@ export default function SystemStatus() {
                 <div className="flex items-baseline justify-between">
                     <span className="text-[13px] text-helios-slate transition-colors group-hover:text-helios-ink">Encoding now</span>
                     <span className="font-mono text-[13px] text-helios-ink">
-                        {stats.active}
+                        {stats.stages.encoding}
                         <span className="text-helios-slate"> / {stats.concurrent_limit}</span>
                     </span>
                 </div>
@@ -150,7 +150,11 @@ export default function SystemStatus() {
 
                             <dl className="grid grid-cols-[1fr_auto] gap-x-6 gap-y-2 px-6 pb-6 text-sm">
                                 <dt className="text-helios-slate">Encoding now</dt>
-                                <dd className="font-mono text-helios-ink">{stats.active} of {stats.concurrent_limit}</dd>
+                                <dd className="font-mono text-helios-ink">{stats.stages.encoding} of {stats.concurrent_limit}</dd>
+                                <dt className="text-helios-slate">Getting ready</dt>
+                                <dd className="font-mono text-helios-ink">{stats.stages.preparing}</dd>
+                                <dt className="text-helios-slate">Joining, checking and saving</dt>
+                                <dd className="font-mono text-helios-ink">{stats.stages.finishing}</dd>
                                 <dt className="text-helios-slate">Completed</dt>
                                 <dd className="font-mono text-helios-ink">{stats.completed}</dd>
                                 <dt className="text-helios-slate">Failed</dt>

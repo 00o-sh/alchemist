@@ -652,6 +652,21 @@ impl Db {
         Ok(())
     }
 
+    /// Puts a job that got ready but never encoded back in the queue, as if it
+    /// had not been picked up. `false` when it was cancelled meanwhile.
+    pub async fn return_to_queue(&self, id: i64) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE jobs
+             SET status = 'queued', progress = 0.0, attempt_count = MAX(attempt_count - 1, 0),
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ? AND status = 'analyzing'",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn restart_failed_jobs(&self) -> Result<u64> {
         let result = sqlx::query(
             "UPDATE jobs

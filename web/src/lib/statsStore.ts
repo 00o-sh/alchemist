@@ -2,7 +2,9 @@ import { useSyncExternalStore } from "react";
 import { apiJson, isApiError } from "./api";
 
 export interface SharedStats {
+    /** Jobs being worked on, at any stage. */
     active: number;
+    stages: { preparing: number; encoding: number; finishing: number };
     concurrent_limit: number;
     completed: number;
     failed: number;
@@ -67,6 +69,11 @@ function scheduleNextPoll(): void {
 function normalizeStats(input: Partial<SharedStats>): SharedStats {
     return {
         active: Number(input.active ?? 0),
+        stages: {
+            preparing: Number(input.stages?.preparing ?? 0),
+            encoding: Number(input.stages?.encoding ?? input.active ?? 0),
+            finishing: Number(input.stages?.finishing ?? 0),
+        },
         concurrent_limit: Math.max(1, Number(input.concurrent_limit ?? 1)),
         completed: Number(input.completed ?? 0),
         failed: Number(input.failed ?? 0),

@@ -3,6 +3,7 @@ use crate::error::Result;
 use crate::media::analyzer::FfmpegAnalyzer;
 use crate::media::executor::FfmpegExecutor;
 use crate::media::planner::BasicPlanner;
+use crate::media::stages::{EncoderTurn, JobSlot};
 use crate::orchestrator::AsyncExecutionObserver;
 use crate::orchestrator::Transcoder;
 use crate::system::hardware::HardwareState;
@@ -707,7 +708,7 @@ struct FinalizeJobContext<'a> {
     temp_output_path: &'a Path,
     plan: &'a TranscodePlan,
     bypass_quality_gates: bool,
-    start_time: std::time::Instant,
+    encode_secs: f64,
     encode_started_at: chrono::DateTime<chrono::Utc>,
     attempt_number: i32,
     metadata: &'a MediaMetadata,
@@ -717,7 +718,7 @@ struct FinalizeJobContext<'a> {
 struct FinalizeFailureContext<'a> {
     plan: &'a TranscodePlan,
     metadata: &'a MediaMetadata,
-    start_time: std::time::Instant,
+    encode_secs: f64,
     encode_started_at: chrono::DateTime<chrono::Utc>,
     attempt_number: i32,
     temp_output_path: &'a Path,
@@ -1777,6 +1778,7 @@ impl Pipeline {
         temp_output_path: &Path,
         // `None`: the encode is kept whatever its size.
         size_reduction_threshold: Option<f64>,
+        slot: &mut JobSlot,
     ) -> Result<Option<SegmentedEncode>> {
         let Some((session, segments)) = self
             .prepare_resume_session(job, plan, metadata, Path::new(&job.output_path))
@@ -1885,6 +1887,20 @@ impl Pipeline {
                 status: RESUME_SESSION_STATUS_SEGMENTS_COMPLETE.to_string(),
             })
             .await?;
+
+        self.update_job_progress(job.id, 99.9).await;
+        let _ = self
+            .event_channels
+            .jobs
+            .send(crate::db::JobEvent::Progress {
+                job_id: job.id,
+                percentage: 99.9,
+                time: String::new(),
+            });
+        slot.wait_to_finish().await;
+        if self.should_stop_job(job.id).await? {
+            return Err(crate::error::AlchemistError::Cancelled);
+        }
 
         let completed_segments = self
             .db
@@ -2440,7 +2456,17 @@ impl Pipeline {
         Ok(())
     }
 
+    /// Runs a job from start to end without waiting for other jobs.
     pub async fn process_job(&self, job: Job) -> std::result::Result<(), JobFailure> {
+        self.process_job_in(job, &mut JobSlot::unlimited()).await
+    }
+
+    /// Runs a job that takes its turns with others through `slot`.
+    pub async fn process_job_in(
+        &self,
+        job: Job,
+        slot: &mut JobSlot,
+    ) -> std::result::Result<(), JobFailure> {
         let file_path = PathBuf::from(&job.input_path);
 
         let file_settings = match self.db.get_file_settings().await {
@@ -2495,8 +2521,6 @@ impl Pipeline {
         tracing::info!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
         tracing::info!("📹 Processing Job #{}: {:?}", job.id, file_name);
         tracing::info!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-
-        let start_time = std::time::Instant::now();
 
         tracing::info!("[Job {}] Phase 1: Analyzing media...", job.id);
         if self.db.increment_attempt_count(job.id).await.is_err() {
@@ -2725,20 +2749,6 @@ impl Pipeline {
                 reason: explanation.legacy_reason.clone(),
                 explanation: Some(explanation.clone()),
             });
-        if self.update_job_state(job.id, next_status).await.is_err() {
-            return Err(JobFailure::Transient);
-        }
-        self.update_job_progress(job.id, 0.0).await;
-
-        match self.should_stop_job(job.id).await {
-            Ok(true) => {
-                tracing::info!("Job {} was cancelled before FFmpeg execution.", job.id);
-                return Ok(());
-            }
-            Ok(false) => {}
-            Err(_) => return Err(JobFailure::Transient),
-        }
-
         let executor = FfmpegExecutor::new(
             self.orchestrator.clone(),
             self.db.clone(),
@@ -2747,7 +2757,12 @@ impl Pipeline {
             self.dry_run,
         );
 
-        let encode_started_at = chrono::Utc::now();
+        // Test clips are short, so on a GPU they run beside the other encodes
+        // while this job waits. In software they would slow those down.
+        let encodes_on_gpu = plan.encoder.is_some_and(Encoder::is_hardware);
+        if !encodes_on_gpu && !self.encoder_turn(&job, slot).await? {
+            return Ok(());
+        }
         // Cancelled, or interrupted by a shutdown, while testing.
         let mut quality_test_stopped = false;
         if !bypass_quality_gates && !plan.is_remux {
@@ -2804,6 +2819,25 @@ impl Pipeline {
                 plan.rate_control = Some(better);
             }
         }
+        if !quality_test_stopped && encodes_on_gpu && !self.encoder_turn(&job, slot).await? {
+            return Ok(());
+        }
+        let start_time = std::time::Instant::now();
+        let encode_started_at = chrono::Utc::now();
+        if self.update_job_state(job.id, next_status).await.is_err() {
+            return Err(JobFailure::Transient);
+        }
+        self.update_job_progress(job.id, 0.0).await;
+
+        match self.should_stop_job(job.id).await {
+            Ok(true) => {
+                tracing::info!("Job {} was cancelled before FFmpeg execution.", job.id);
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(_) => return Err(JobFailure::Transient),
+        }
+
         let execution_result = if quality_test_stopped {
             Err(crate::error::AlchemistError::Cancelled)
         } else {
@@ -2815,6 +2849,7 @@ impl Pipeline {
                     &temp_output_path,
                     (!bypass_quality_gates)
                         .then_some(config_snapshot.transcode.size_reduction_threshold),
+                    slot,
                 )
                 .await
             {
@@ -2885,7 +2920,7 @@ impl Pipeline {
                                 failure_summary: Some(message.clone()),
                                 input_size_bytes: Some(metadata.size_bytes as i64),
                                 output_size_bytes: None,
-                                encode_time_seconds: Some(start_time.elapsed().as_secs_f64()),
+                                encode_time_seconds: Some(slot.encode_secs(start_time)),
                             },
                         )
                         .await;
@@ -2936,13 +2971,16 @@ impl Pipeline {
                             failure_summary: Some(summary.to_string()),
                             input_size_bytes: Some(metadata.size_bytes as i64),
                             output_size_bytes: None,
-                            encode_time_seconds: Some(start_time.elapsed().as_secs_f64()),
+                            encode_time_seconds: Some(slot.encode_secs(start_time)),
                         },
                     )
                     .await;
                     return Err(JobFailure::EncoderUnavailable);
                 }
 
+                // Encodes without segments have not given their encoder up yet.
+                slot.wait_to_finish().await;
+                let encode_secs = slot.encode_secs(start_time);
                 if let Err(err) = self
                     .finalize_job(
                         job.clone(),
@@ -2953,7 +2991,7 @@ impl Pipeline {
                             temp_output_path: &temp_output_path,
                             plan: &plan,
                             bypass_quality_gates,
-                            start_time,
+                            encode_secs,
                             encode_started_at,
                             attempt_number: current_attempt_number,
                             metadata,
@@ -2966,7 +3004,7 @@ impl Pipeline {
                         FinalizeFailureContext {
                             plan: &plan,
                             metadata,
-                            start_time,
+                            encode_secs,
                             encode_started_at,
                             attempt_number: current_attempt_number,
                             temp_output_path: &temp_output_path,
@@ -3068,7 +3106,7 @@ impl Pipeline {
                             failure_summary: None,
                             input_size_bytes: Some(metadata.size_bytes as i64),
                             output_size_bytes: None,
-                            encode_time_seconds: Some(start_time.elapsed().as_secs_f64()),
+                            encode_time_seconds: Some(slot.encode_secs(start_time)),
                         },
                     )
                     .await;
@@ -3091,12 +3129,44 @@ impl Pipeline {
                             failure_summary: Some(msg),
                             input_size_bytes: Some(metadata.size_bytes as i64),
                             output_size_bytes: None,
-                            encode_time_seconds: Some(start_time.elapsed().as_secs_f64()),
+                            encode_time_seconds: Some(slot.encode_secs(start_time)),
                         },
                     )
                     .await;
                 }
                 Err(map_failure(&e))
+            }
+        }
+    }
+
+    /// Waits for an encoder. `false`: the job was cancelled or went back to the
+    /// queue meanwhile.
+    async fn encoder_turn(
+        &self,
+        job: &Job,
+        slot: &mut JobSlot,
+    ) -> std::result::Result<bool, JobFailure> {
+        match slot.wait_for_encoder(|| self.should_stop_job(job.id)).await {
+            Ok(EncoderTurn::Encode) => Ok(true),
+            Ok(EncoderTurn::Stop) => {
+                tracing::info!("Job {} was cancelled before its encode.", job.id);
+                Ok(false)
+            }
+            Ok(EncoderTurn::GiveBack) => match self.db.return_to_queue(job.id).await {
+                Ok(returned) => {
+                    if returned {
+                        self.announce_job_state(job.id, crate::db::JobState::Queued);
+                    }
+                    Ok(false)
+                }
+                Err(err) => {
+                    tracing::error!(job_id = job.id, "Failed to requeue the job: {err}");
+                    Err(JobFailure::Transient)
+                }
+            },
+            Err(err) => {
+                tracing::error!(job_id = job.id, "Failed to wait for an encoder: {err}");
+                Err(JobFailure::Transient)
             }
         }
     }
@@ -3486,7 +3556,7 @@ impl Pipeline {
         }
 
         let reduction = 1.0 - (output_size as f64 / input_size as f64);
-        let encode_duration = context.start_time.elapsed().as_secs_f64();
+        let encode_duration = context.encode_secs;
 
         // Snapshot config to an owned value and release the read lock immediately.
         // The rest of finalize spans long `.await` points (VMAF spawn_blocking,
@@ -3860,7 +3930,7 @@ impl Pipeline {
                 failure_summary: Some(message),
                 input_size_bytes: Some(context.metadata.size_bytes as i64),
                 output_size_bytes: None,
-                encode_time_seconds: Some(context.start_time.elapsed().as_secs_f64()),
+                encode_time_seconds: Some(context.encode_secs),
             },
         )
         .await;
@@ -4973,7 +5043,14 @@ mod tests {
             };
 
             let result = pipeline
-                .execute_resumable_transcode(&job, &plan, &analysis.metadata, &temp_output, None)
+                .execute_resumable_transcode(
+                    &job,
+                    &plan,
+                    &analysis.metadata,
+                    &temp_output,
+                    None,
+                    &mut JobSlot::unlimited(),
+                )
                 .await?;
             assert!(result.is_some(), "{label}: resume path not taken");
             let actual =
@@ -5462,7 +5539,7 @@ mod tests {
                 FinalizeFailureContext {
                     plan: &plan,
                     metadata: &metadata,
-                    start_time: std::time::Instant::now(),
+                    encode_secs: 1.0,
                     encode_started_at: chrono::Utc::now(),
                     attempt_number: 1,
                     temp_output_path: &temp_output,
@@ -5845,7 +5922,14 @@ mod tests {
         let temp_output = temp_output_path_for(&output, job.id);
 
         let stopped = pipeline
-            .execute_resumable_transcode(&job, &plan, &analysis.metadata, &temp_output, Some(0.3))
+            .execute_resumable_transcode(
+                &job,
+                &plan,
+                &analysis.metadata,
+                &temp_output,
+                Some(0.3),
+                &mut JobSlot::unlimited(),
+            )
             .await?;
         let Some(SegmentedEncode::NotSmaller(reason)) = stopped else {
             panic!("expected an early stop");
@@ -5862,7 +5946,14 @@ mod tests {
 
         // The same encode runs to the end when its size does not matter.
         let finished = pipeline
-            .execute_resumable_transcode(&job, &plan, &analysis.metadata, &temp_output, None)
+            .execute_resumable_transcode(
+                &job,
+                &plan,
+                &analysis.metadata,
+                &temp_output,
+                None,
+                &mut JobSlot::unlimited(),
+            )
             .await?;
         assert!(matches!(finished, Some(SegmentedEncode::Finished(_))));
 
@@ -5924,7 +6015,7 @@ mod tests {
                     temp_output_path: &temp_output,
                     plan: &plan,
                     bypass_quality_gates: false,
-                    start_time: std::time::Instant::now(),
+                    encode_secs: 1.0,
                     encode_started_at: chrono::Utc::now(),
                     attempt_number: 1,
                     metadata: &analysis.metadata,
@@ -6411,7 +6502,7 @@ mod tests {
                     temp_output_path: &temp_output,
                     plan: &plan,
                     bypass_quality_gates: true,
-                    start_time: std::time::Instant::now(),
+                    encode_secs: 1.0,
                     encode_started_at: chrono::Utc::now(),
                     attempt_number: 1,
                     metadata: &metadata,
@@ -6546,7 +6637,7 @@ mod tests {
                 FinalizeFailureContext {
                     plan: &plan,
                     metadata: &metadata,
-                    start_time: std::time::Instant::now(),
+                    encode_secs: 1.0,
                     encode_started_at: chrono::Utc::now(),
                     attempt_number: 1,
                     temp_output_path: &temp_output,
@@ -6732,7 +6823,7 @@ mod tests {
                     temp_output_path: &temp_output,
                     plan: &plan,
                     bypass_quality_gates: true,
-                    start_time: std::time::Instant::now(),
+                    encode_secs: 1.0,
                     encode_started_at: chrono::Utc::now(),
                     attempt_number: 1,
                     metadata: &metadata,
@@ -6862,7 +6953,14 @@ mod tests {
 
         let temp_output = temp_output_path_for(&output, job.id);
         let result = pipeline
-            .execute_resumable_transcode(&job, &plan, &analysis.metadata, &temp_output, None)
+            .execute_resumable_transcode(
+                &job,
+                &plan,
+                &analysis.metadata,
+                &temp_output,
+                None,
+                &mut JobSlot::unlimited(),
+            )
             .await?;
         assert!(result.is_some());
         assert!(temp_output.exists());

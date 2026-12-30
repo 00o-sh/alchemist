@@ -33,6 +33,12 @@ All notable changes to this project will be documented in this file.
 - **Films that end without sound.** The check before an original is deleted no
   longer refuses a film whose own sound stops well before the picture does.
 
+- **Separate queues for getting ready and finishing.** `concurrent_jobs` counts
+  encodes only. Files are probed, planned and test-encoded while others encode,
+  and an encoded file gives its place to the next one while it is joined,
+  checked and saved. New encodes wait while four files are being finished, so
+  temporary files cannot pile up. Engine status and stats list the `stages`.
+
 - **The whole API over MCP.** `alchemist_api_read` and `alchemist_api_change`
   reach every REST operation the other tools do not cover, such as library
   intelligence, all settings, health checks and re-checking skipped files.

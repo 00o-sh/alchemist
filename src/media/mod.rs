@@ -9,3 +9,4 @@ pub mod plan_preview;
 pub mod planner;
 pub mod processor;
 pub mod scanner;
+pub mod stages;

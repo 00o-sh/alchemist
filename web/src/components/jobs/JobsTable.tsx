@@ -88,7 +88,9 @@ function StatusDetail({ job, tick, encodeStartTimes }: {
     let title: string | undefined;
 
     if (RUNNING_STATUSES.includes(job.status)) {
-        if (job.status === "encoding") {
+        if (job.status === "encoding" && job.progress >= 99.9) {
+            parts.push("Joining, checking and saving");
+        } else if (job.status === "encoding") {
             const eta = calcEta(encodeStartTimes, job.id, job.progress);
             if (eta) parts.push(eta);
             if (job.encoder) parts.push(job.encoder);

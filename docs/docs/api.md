@@ -254,6 +254,8 @@ Response fields include:
 - `manual_paused`
 - `scheduler_paused`
 - `draining`
+- `concurrent_limit`: files encoded at the same time
+- `stages`: how many files are `preparing`, `encoding` and `finishing`
 - `blocked_reason`: `manual_paused`, `scheduled_pause`,
   `draining`, `workers_busy`, or `null`
 
