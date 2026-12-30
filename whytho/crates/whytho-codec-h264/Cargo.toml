@@ -11,4 +11,4 @@ whytho-types.workspace = true
 rust_h264.workspace = true
 
 [dev-dependencies]
-proptest = "1"
+proptest = "=1.9.0"

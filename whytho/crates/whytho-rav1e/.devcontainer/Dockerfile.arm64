@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/devcontainers/rust:dev-1-bookworm AS cargo-applets
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/devcontainers/rust:dev-1-bookworm@sha256:3a10b2aeea994689280ba9200d6d7fb1e5eebe2f305b93d07493f5534c403d22 AS cargo-applets
 ARG CARGO_BUILD_TARGET=aarch64-unknown-linux-gnu
 ARG CARGO_INSTALL_ROOT=/opt/cargo
 ARG CARGO_PROFILE_RELEASE_STRIP=true
@@ -18,7 +18,7 @@ RUN cargo install cargo-c --version "0.9.27+cargo-0.74.0" \
  && cargo install cargo-fuzz --version "0.11.2" \
  && rm -rf /usr/local/cargo/registry
 
-FROM mcr.microsoft.com/devcontainers/rust:dev-1-bookworm
+FROM mcr.microsoft.com/devcontainers/rust:dev-1-bookworm@sha256:3a10b2aeea994689280ba9200d6d7fb1e5eebe2f305b93d07493f5534c403d22
 RUN dpkg --add-architecture amd64 \
  && apt-get update && export DEBIAN_FRONTEND=noninteractive \
  && apt-get install -y --no-install-recommends \

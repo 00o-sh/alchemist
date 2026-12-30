@@ -4,7 +4,7 @@ replicaCount: 1
 image:
   repository: ghcr.io/bybrooklyn/alchemist
   pullPolicy: IfNotPresent
-  tag: "latest"
+  tag: "latest@sha256:43838c60d6d3aaa07877b9ac3659625bc69e1e6e7021a349a319cc86072100f4"
 
 imagePullSecrets: []
 nameOverride: ""

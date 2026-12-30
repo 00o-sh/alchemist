@@ -26,7 +26,7 @@ jobs:
 
     steps:
       - name: "Install rust-toolchain stable"
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
           toolchain : stable
           components: clippy, rustfmt
@@ -37,7 +37,7 @@ jobs:
           cargo -vV
 
       - name: "Checkout"
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: "Cargo formatting"
         id: cargo_fmt
@@ -59,7 +59,7 @@ jobs:
       - name: Cache Matroska_test_files
         id: cache-mkv-test-files
         if: $${{ always() }}
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           key: mkv-test-files # static key, no variant needed
           path: tests/data/test*.mkv
