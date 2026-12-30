@@ -24,7 +24,7 @@ utils = ["tokio/io-util"]
 
 [dev-dependencies]
 roxmltree = "=0.21.1"
-tokio-test = "=0.4.5"
+tokio-test = "=0.4.6"
 tokio     = { version = "=1.53.3", features = ["full"] }
 mkv-element = { path = ".", features = ["tokio", "utils"] }
 remote-file = "=0.2.1"
