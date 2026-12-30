@@ -47,6 +47,12 @@ pub(crate) struct TranscodeSettingsPayload {
     pub(crate) subtitle_mode: crate::config::SubtitleMode,
     #[serde(default)]
     pub(crate) stream_rules: crate::config::StreamRules,
+    /// Omitted: the saved value is kept.
+    #[serde(default)]
+    pub(crate) lossless_audio: Option<crate::config::LosslessAudioMode>,
+    /// 0 for no limit. Omitted: the saved value is kept.
+    #[serde(default)]
+    pub(crate) max_source_height: Option<u32>,
 }
 
 pub(crate) async fn get_transcode_settings_handler(
@@ -68,6 +74,8 @@ pub(crate) async fn get_transcode_settings_handler(
         tonemap_desat: config.transcode.tonemap_desat,
         subtitle_mode: config.transcode.subtitle_mode,
         stream_rules: config.transcode.stream_rules.clone(),
+        lossless_audio: Some(config.transcode.lossless_audio),
+        max_source_height: Some(config.transcode.max_source_height),
     })
 }
 
@@ -95,6 +103,12 @@ pub(crate) async fn update_transcode_settings_handler(
     next_config.transcode.tonemap_desat = payload.tonemap_desat;
     next_config.transcode.subtitle_mode = payload.subtitle_mode;
     next_config.transcode.stream_rules = payload.stream_rules.clone();
+    if let Some(lossless_audio) = payload.lossless_audio {
+        next_config.transcode.lossless_audio = lossless_audio;
+    }
+    if let Some(max_source_height) = payload.max_source_height {
+        next_config.transcode.max_source_height = max_source_height;
+    }
 
     if let Err(e) = next_config.validate() {
         return api_error_response(

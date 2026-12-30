@@ -27,6 +27,7 @@ interface TranscodeSettingsPayload {
         keep_subtitle_languages: string[];
         keep_forced_subtitles: boolean;
     };
+    lossless_audio?: "opus" | "copy";
 }
 
 const FIELD_CLASS =
@@ -358,6 +359,22 @@ export default function TranscodeSettings() {
                             })
                         }
                     />
+                </div>
+
+                <div className="space-y-1.5">
+                    <label htmlFor="transcode-lossless-audio" className="block text-sm text-helios-slate">
+                        Lossless audio (Atmos, DTS-HD, FLAC, PCM)
+                    </label>
+                    <select
+                        id="transcode-lossless-audio"
+                        value={settings.lossless_audio ?? "opus"}
+                        onChange={(e) => setSettings({ ...settings, lossless_audio: e.target.value === "copy" ? "copy" : "opus" })}
+                        className={FIELD_CLASS}
+                    >
+                        <option value="opus">Shrink to Opus, same channels</option>
+                        <option value="copy">Keep as it is</option>
+                    </select>
+                    <p className="text-[13px] text-helios-slate">Applies to MKV output. Dolby Digital and AAC are always copied. Opus drops the Atmos height effects.</p>
                 </div>
 
                 <div className="space-y-1.5">

@@ -364,6 +364,8 @@ fn sample_transcode_payload() -> TranscodeSettingsPayload {
         tonemap_desat: 0.2,
         subtitle_mode: crate::config::SubtitleMode::Copy,
         stream_rules: crate::config::StreamRules::default(),
+        lossless_audio: None,
+        max_source_height: None,
     }
 }
 
@@ -5971,12 +5973,19 @@ async fn mcp_settings_update_merges_into_the_saved_settings()
         &app,
         &token,
         "alchemist_update_transcode_settings",
-        json!({ "changes": { "stream_rules": { "keep_subtitle_languages": ["eng"] } } }),
+        json!({ "changes": {
+            "lossless_audio": "copy",
+            "stream_rules": { "keep_subtitle_languages": ["eng"] }
+        } }),
     )
     .await?;
     assert_eq!(result["isError"], false, "{result}");
     {
         let config = state.config.read().await;
+        assert_eq!(
+            config.transcode.lossless_audio,
+            crate::config::LosslessAudioMode::Copy
+        );
         assert_eq!(
             config.transcode.stream_rules.keep_subtitle_languages,
             vec!["eng".to_string()]
@@ -6002,6 +6011,93 @@ async fn mcp_settings_update_merges_into_the_saved_settings()
     )
     .await?;
     assert_eq!(typo["isError"], true);
+
+    cleanup_paths(&[config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_api_tools_follow_the_rest_api() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    let (state, app, config_path, db_path) = build_test_app(false, 8, |config| {
+        config.mcp.allow_writes = true;
+        config.scanner.watch_enabled = true;
+        config.integrations.radarr = Some(crate::config::ArrConnection {
+            url: "http://radarr:7878".to_string(),
+            api_key: "radarr-secret".to_string(),
+            remote_root: None,
+            local_root: None,
+        });
+    })
+    .await?;
+    let full = create_api_token(
+        state.db.as_ref(),
+        crate::db::ApiTokenAccessLevel::FullAccess,
+    )
+    .await?;
+    let read_only =
+        create_api_token(state.db.as_ref(), crate::db::ApiTokenAccessLevel::ReadOnly).await?;
+    const READ: &str = "alchemist_api_read";
+    const CHANGE: &str = "alchemist_api_change";
+
+    let operation = |name: &str| json!({ "operation": name });
+    let intelligence = mcp_tool(&app, &full, READ, operation("library_intelligence")).await?;
+    assert_eq!(intelligence["isError"], false, "{intelligence}");
+    assert!(intelligence.to_string().contains("recommendations"));
+    let all = mcp_tool(&app, &full, READ, operation("settings_all")).await?;
+    assert_eq!(all["isError"], false, "{all}");
+    assert!(all.to_string().contains("radarr:7878"));
+    assert!(!all.to_string().contains("radarr-secret"));
+
+    // Only the named field changes.
+    let changed = mcp_tool(
+        &app,
+        &full,
+        CHANGE,
+        json!({ "operation": "settings_system_update", "body": { "exclude_paths": ["Extras"] } }),
+    )
+    .await?;
+    assert_eq!(changed["isError"], false, "{changed}");
+    let saved = crate::config::Config::load(&config_path)?;
+    assert_eq!(saved.scanner.exclude_paths, vec!["Extras".to_string()]);
+    assert!(saved.scanner.watch_enabled);
+
+    for (tool, arguments, message) in [
+        (READ, operation("settings_system_update"), CHANGE),
+        (CHANGE, operation("settings_system_update"), "body"),
+        (CHANGE, operation("job_delete"), "id"),
+        (READ, operation("nonsense"), "unknown operation"),
+        (
+            READ,
+            json!({ "operation": "logs", "query": { "pages": 2 } }),
+            "query parameter",
+        ),
+        (
+            CHANGE,
+            json!({ "operation": "settings_system_update", "body": { "exclude": [] } }),
+            "unknown setting",
+        ),
+    ] {
+        let refused = mcp_tool(&app, &full, tool, arguments).await?;
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(refused.to_string().contains(message), "{refused}");
+    }
+    let logs = json!({ "operation": "logs", "query": { "page": 1, "limit": 5 } });
+    assert_eq!(mcp_tool(&app, &full, READ, logs).await?["isError"], false);
+
+    // A read-only token gets what its REST requests get.
+    let names = mcp_tool_names(&app, &read_only).await?;
+    assert!(names.contains(&READ.to_string()) && !names.contains(&CHANGE.to_string()));
+    let stats = mcp_tool(&app, &read_only, READ, operation("stats_daily")).await?;
+    assert_eq!(stats["isError"], false, "{stats}");
+    let refused = mcp_tool(&app, &read_only, READ, operation("settings_all")).await?;
+    assert_eq!(refused["isError"], true, "{refused}");
+    let refused = mcp_tool(&app, &read_only, CHANGE, operation("scan_folders")).await?;
+    assert_eq!(refused["isError"], true, "{refused}");
+
+    state.config.write().await.mcp.allow_writes = false;
+    let refused = mcp_tool(&app, &full, CHANGE, operation("jobs_clear_completed")).await?;
+    assert_eq!(refused["isError"], true, "{refused}");
 
     cleanup_paths(&[config_path, db_path]);
     Ok(())
