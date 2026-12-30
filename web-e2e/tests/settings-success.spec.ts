@@ -408,6 +408,30 @@ test("system engine mode changes refresh runtime controls", async ({ page }) => 
   await expect(page.getByText(/Manual override active/i)).toBeVisible();
 });
 
+test("the exclude list is shown and saved one entry per line", async ({ page }) => {
+  let savedBody: Record<string, unknown> | null = null;
+  await page.route("**/api/settings/system", async (route) => {
+    if (route.request().method() === "POST") {
+      savedBody = route.request().postDataJSON() as Record<string, unknown>;
+    }
+    await fulfillJson(route, 200, {
+      monitoring_poll_interval: 2,
+      watch_enabled: true,
+      exclude_paths: ["Extras"],
+    });
+  });
+
+  await page.goto("/settings?tab=system");
+  const list = page.getByLabel("Files and folders to leave alone");
+  await expect(list).toHaveValue("Extras");
+  await list.fill("Extras\n/movies/Some Film (2023)");
+  await page.getByRole("button", { name: "Save settings" }).click();
+
+  await expect
+    .poll(() => savedBody?.exclude_paths)
+    .toEqual(["Extras", "/movies/Some Film (2023)"]);
+});
+
 test("subtitle language rules round-trip through the transcode save payload", async ({ page }) => {
   let savedBody: Record<string, unknown> | null = null;
 
