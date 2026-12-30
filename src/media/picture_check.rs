@@ -296,27 +296,17 @@ async fn scoring_ffmpeg() -> Option<&'static str> {
         .as_deref()
 }
 
-/// How much sooner than the film the sound may end.
+/// How much sooner than the film, or than the source's sound, the sound may end.
 const AUDIO_END_GAP_SECS: f64 = 30.0;
 
 /// Decodes every audio track of `path` and says what went wrong, if anything.
 /// The stream counts and the length can be right in a file whose sound does
-/// not decode.
-pub async fn audio_problem(path: &Path, duration_secs: f64) -> Option<String> {
-    let mut command = Command::new("ffmpeg");
-    command
-        .args(["-hide_banner", "-nostdin", "-nostats", "-v", "error"])
-        .args(["-progress", "pipe:1", "-i"])
-        .arg(path)
-        .args(["-map", "0:a?", "-vn", "-sn", "-dn", "-f", "null", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let output = match tokio::time::timeout(COMMAND_TIMEOUT, command.output()).await {
-        Err(_) => return Some("checking its audio took too long".to_string()),
-        Ok(Err(err)) => return Some(format!("its audio could not be checked: {err}")),
-        Ok(Ok(output)) => output,
+/// not decode. Sound that ends well before the film is only a problem when the
+/// sound of `source` goes on for longer.
+pub async fn audio_problem(path: &Path, source: &Path, duration_secs: f64) -> Option<String> {
+    let output = match decode_audio(path).await {
+        Ok(output) => output,
+        Err(problem) => return Some(problem),
     };
     let log = String::from_utf8_lossy(&output.stderr);
     // FFmpeg skips what it cannot read or decode and still exits with success.
@@ -338,8 +328,39 @@ pub async fn audio_problem(path: &Path, duration_secs: f64) -> Option<String> {
         return Some(format!("its audio does not decode: {line}"));
     }
     let decoded_secs = decoded_seconds(&String::from_utf8_lossy(&output.stdout))?;
-    (decoded_secs + AUDIO_END_GAP_SECS.min(duration_secs / 4.0) < duration_secs)
-        .then(|| format!("its audio ends at {decoded_secs:.0} s of {duration_secs:.0} s"))
+    let gap_secs = AUDIO_END_GAP_SECS.min(duration_secs / 4.0);
+    if decoded_secs + gap_secs >= duration_secs {
+        return None;
+    }
+    let source_secs = decode_audio(source)
+        .await
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| decoded_seconds(&String::from_utf8_lossy(&output.stdout)));
+    if source_secs.is_some_and(|source_secs| decoded_secs + gap_secs >= source_secs) {
+        return None;
+    }
+    Some(format!(
+        "its audio ends at {decoded_secs:.0} s of {duration_secs:.0} s"
+    ))
+}
+
+async fn decode_audio(path: &Path) -> std::result::Result<std::process::Output, String> {
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-hide_banner", "-nostdin", "-nostats", "-v", "error"])
+        .args(["-progress", "pipe:1", "-i"])
+        .arg(path)
+        .args(["-map", "0:a?", "-vn", "-sn", "-dn", "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(COMMAND_TIMEOUT, command.output()).await {
+        Err(_) => Err("checking its audio took too long".to_string()),
+        Ok(Err(err)) => Err(format!("its audio could not be checked: {err}")),
+        Ok(Ok(output)) => Ok(output),
+    }
 }
 
 /// The last `out_time_us` of FFmpeg's progress report. `None` when it never
@@ -516,12 +537,30 @@ mod tests {
         let broken = dir.join("broken.mkv");
         std::fs::write(&broken, bytes)?;
         let (good, broken) = (
-            audio_problem(&good, 20.0).await,
-            audio_problem(&broken, 20.0).await,
+            audio_problem(&good, &good, 20.0).await,
+            audio_problem(&broken, &good, 20.0).await,
         );
         std::fs::remove_dir_all(&dir)?;
         assert_eq!(good, None);
         assert!(broken.is_some());
+        Ok(())
+    }
+
+    /// Some films have a stretch without sound at the end, as after the credits.
+    #[tokio::test]
+    async fn sound_may_end_early_only_when_the_source_does_too() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("alchemist_audio_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let (short, full) = (dir.join("short.mkv"), dir.join("full.mkv"));
+        for (seconds, path) in [(60, &short), (100, &full)] {
+            let source = format!("sine=duration={seconds}");
+            run_ffmpeg(&["-f", "lavfi", "-i", &source, "-c:a", "flac"], path)?;
+        }
+        let same = audio_problem(&short, &short, 100.0).await;
+        let lost = audio_problem(&short, &full, 100.0).await;
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(same, None);
+        assert!(lost.is_some_and(|problem| problem.contains("ends at 60 s")));
         Ok(())
     }
 }
