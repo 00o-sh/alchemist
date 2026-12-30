@@ -21,6 +21,9 @@ pub struct GpuUsage {
     pub memory_percent: Option<f32>,
 }
 
+/// Clients by device and client id.
+type Clients = HashMap<(String, u64), Client>;
+
 /// One open DRM file, as its fdinfo describes it.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Client {
@@ -110,7 +113,7 @@ impl Client {
 
 /// Every DRM client visible under `proc_root`, once each: duplicated file
 /// descriptors describe the same client.
-fn read_clients(proc_root: &Path) -> HashMap<(String, u64), Client> {
+fn read_clients(proc_root: &Path) -> Clients {
     let mut clients = HashMap::new();
     let Ok(processes) = std::fs::read_dir(proc_root) else {
         return clients;
@@ -147,8 +150,8 @@ fn read_clients(proc_root: &Path) -> HashMap<(String, u64), Client> {
 
 /// Usage of the busiest device between two readings.
 fn usage_between(
-    before: &HashMap<(String, u64), Client>,
-    now: &HashMap<(String, u64), Client>,
+    before: &Clients,
+    now: &Clients,
     elapsed_ns: u64,
     vram_total: impl Fn(&str) -> Option<u64>,
 ) -> GpuUsage {
@@ -221,7 +224,7 @@ fn has_supported_gpu(drm_class: &Path) -> bool {
 /// reading, so each call covers the time since the one before.
 #[derive(Default)]
 pub struct GpuSampler {
-    last: Option<(Instant, HashMap<(String, u64), Client>)>,
+    last: Option<(Instant, Clients)>,
 }
 
 impl GpuSampler {
@@ -276,7 +279,7 @@ drm-resident-stolen-local0:\t0\ndrm-engine-render:\t0 ns
 drm-engine-video:\t82357418572 ns\ndrm-engine-capacity-video:\t2
 drm-engine-video-enhance:\t0 ns\ndrm-engine-capacity-video-enhance:\t2\n";
 
-    fn reading(texts: &[&str]) -> HashMap<(String, u64), Client> {
+    fn reading(texts: &[&str]) -> Clients {
         texts
             .iter()
             .filter_map(|text| parse_fdinfo(text))
