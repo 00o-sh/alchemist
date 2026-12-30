@@ -10,7 +10,7 @@ interface SystemSettingsPayload {
     conversion_upload_limit_gb: number;
     conversion_download_retention_hours: number;
     watch_enabled: boolean;
-    exclude_paths: string[];
+    exclude_paths?: string[];
     update_channel: "stable" | "rc" | "nightly";
     update_auto_check: boolean;
     update_check_interval_hours: number;
@@ -380,7 +380,7 @@ export default function SystemSettings() {
                             id="system-exclude-paths"
                             rows={4}
                             spellCheck={false}
-                            value={settings.exclude_paths.join("\n")}
+                            value={(settings.exclude_paths ?? []).join("\n")}
                             onChange={(e) => updateSettings("exclude_paths", e.target.value.split("\n"))}
                             placeholder={"/movies/The Flash (2023)\n*-trailer.*"}
                             className="mt-2 w-full rounded-md border border-helios-line bg-helios-surface px-3 py-2 font-mono text-[13px] text-helios-ink"
