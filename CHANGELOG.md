@@ -39,6 +39,11 @@ All notable changes to this project will be documented in this file.
   checked and saved. New encodes wait while four files are being finished, so
   temporary files cannot pile up. Engine status and stats list the `stages`.
 
+- **Test clips far ahead.** On a GPU, the quality test works through the whole
+  queue beside the encodes and keeps its results, also over a restart. It also
+  estimates the size: a file that would clearly not get small enough is skipped
+  without an encode. Not in `balanced` mode.
+
 - **The whole API over MCP.** `alchemist_api_read` and `alchemist_api_change`
   reach every REST operation the other tools do not cover, such as library
   intelligence, all settings, health checks and re-checking skipped files.
@@ -60,6 +65,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Encodes go on while newly found files are looked at for the first time. A
+  large new library used to hold up everything until its last file was probed.
+  `balanced` mode still waits, as it allows one file per disk.
 - Progress moves steadily through long files. It used to stand still for a
   10-minute segment and then jump, because FFmpeg's position was measured
   against the whole file instead of the segment.

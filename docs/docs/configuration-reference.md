@@ -40,7 +40,7 @@ manual update guidance instead.
 | `size_reduction_threshold` | float | `0.3` | Minimum predicted size reduction required before a transcode is worth doing |
 | `min_bpp_threshold` | float | `0.1` | Minimum bits-per-pixel threshold used by the planner to decide whether a file is already efficiently compressed |
 | `min_file_size_mb` | int | `50` | Skip files smaller than this size |
-| `concurrent_jobs` | int | `1` | Files encoded at the same time, before engine-mode overrides. Up to two more get ready meanwhile, and encoded files are joined, checked and saved without holding up the next encode. In `balanced` mode, one file per disk at a time |
+| `concurrent_jobs` | int | `1` | Files encoded at the same time, before engine-mode overrides. Others get ready meanwhile, and encoded files are joined, checked and saved without holding up the next encode. In `balanced` mode, one file per disk at a time |
 | `threads` | int | `0` | CPU thread count per job; `0` means automatic |
 | `quality_profile` | string | `"balanced"` | Quality/speed tradeoff preset |
 | `output_codec` | string | `"av1"` | Target codec: `av1`, `hevc`, or `h264` |

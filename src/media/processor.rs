@@ -30,6 +30,9 @@ pub struct Agent {
     pub(crate) engine_mode: Arc<tokio::sync::RwLock<crate::config::EngineMode>>,
     dry_run: bool,
     in_flight_jobs: Arc<AtomicUsize>,
+    /// Files whose test clips run ahead of their turn (also counted in
+    /// in_flight_jobs).
+    prechecks_in_flight: Arc<AtomicUsize>,
     /// Jobs currently running on the CPU lane (also counted in in_flight_jobs).
     cpu_lane_in_flight: Arc<AtomicUsize>,
     idle_notified: Arc<AtomicBool>,
@@ -84,6 +87,7 @@ impl Agent {
             engine_mode: Arc::new(tokio::sync::RwLock::new(engine_mode)),
             dry_run,
             in_flight_jobs: Arc::new(AtomicUsize::new(0)),
+            prechecks_in_flight: Arc::new(AtomicUsize::new(0)),
             cpu_lane_in_flight: Arc::new(AtomicUsize::new(0)),
             idle_notified: Arc::new(AtomicBool::new(false)),
             analyzing_boot: Arc::new(AtomicBool::new(false)),
@@ -336,6 +340,7 @@ impl Agent {
     /// CPU lane, which does all three by itself, counts as encoding.
     pub fn stage_counts(&self) -> StageCounts {
         let mut counts = self.stages.counts();
+        counts.preparing += self.prechecks_in_flight.load(Ordering::SeqCst);
         counts.encoding += self.cpu_lane_in_flight.load(Ordering::SeqCst);
         counts
     }
@@ -634,8 +639,7 @@ impl Agent {
     pub async fn run_loop(self: Arc<Self>) {
         debug!("Agent loop started.");
         loop {
-            // Block while paused OR while boot analysis runs
-            if self.is_paused() || self.is_boot_analyzing() {
+            if self.is_paused() || self.analysis_blocks_encodes().await {
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                 continue;
             }
@@ -724,6 +728,7 @@ impl Agent {
                         self.concurrent_jobs_limit()
                     );
                     if self.in_flight_jobs.load(Ordering::SeqCst) == 0
+                        && !self.is_boot_analyzing()
                         && !self.idle_notified.swap(true, Ordering::SeqCst)
                     {
                         let _ = self.event_channels.system.send(SystemEvent::EngineIdle);
@@ -738,6 +743,67 @@ impl Agent {
                 }
             }
         }
+    }
+
+    /// Whether encodes wait for the first look at new files. A file being looked
+    /// at is out of the queue, so encodes can go on beside it. Balanced mode has
+    /// one file per disk at a time, and the look counts as one.
+    async fn analysis_blocks_encodes(&self) -> bool {
+        self.is_boot_analyzing() && self.current_mode().await == crate::config::EngineMode::Balanced
+    }
+
+    /// Works through the queue ahead of the encodes: runs each file's test clips
+    /// and drops the ones not worth encoding. The clips are short, so this needs
+    /// a GPU to run beside the encodes; in software it would slow them down.
+    pub async fn run_precheck_loop(self: Arc<Self>) {
+        loop {
+            let wait = match self.precheck_next().await {
+                Ok(true) => continue,
+                Ok(false) => 5,
+                Err(err) => {
+                    error!("Checking files ahead failed: {err}");
+                    30
+                }
+            };
+            tokio::time::sleep(tokio::time::Duration::from_secs(wait)).await;
+        }
+    }
+
+    /// `false` when there is nothing to check now.
+    async fn precheck_next(&self) -> Result<bool> {
+        let wanted = {
+            let config = self.config.read().await;
+            config.quality.enable_vmaf && config.quality.max_quality_retries > 0
+        };
+        let on_gpu = self
+            .hardware_state
+            .snapshot()
+            .await
+            .is_some_and(|hardware| hardware.vendor != crate::system::hardware::Vendor::Cpu);
+        if !wanted
+            || !on_gpu
+            || self.dry_run
+            || self.is_paused()
+            || self.is_draining()
+            || self.current_mode().await == crate::config::EngineMode::Balanced
+        {
+            return Ok(false);
+        }
+        let Some(job) = self.db.claim_next_precheck().await? else {
+            return Ok(false);
+        };
+        struct Guard<'a>(&'a AtomicUsize, &'a AtomicUsize);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+                self.1.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.in_flight_jobs.fetch_add(1, Ordering::SeqCst);
+        self.prechecks_in_flight.fetch_add(1, Ordering::SeqCst);
+        let _guard = Guard(&self.in_flight_jobs, &self.prechecks_in_flight);
+        self.pipeline().precheck_job(job).await?;
+        Ok(true)
     }
 
     /// The CPU lane: while the GPU works through its own slots, claim up to
@@ -757,7 +823,7 @@ impl Agent {
                 || !cpu_allowed
                 || crate::media::pipeline::cpu_lane_paused()
                 || self.is_paused()
-                || self.is_boot_analyzing()
+                || self.analysis_blocks_encodes().await
                 || self.is_draining()
                 || self.cpu_lane_in_flight.load(Ordering::SeqCst) >= lane_limit;
             if idle {
@@ -1322,6 +1388,25 @@ mod analysis_pass_tests {
         assert_eq!(done.len(), 2);
         assert!(root.join("a-out.mkv").exists() && root.join("b-out.mkv").exists());
         std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_first_look_at_new_files_only_holds_encodes_in_balanced_mode() -> anyhow::Result<()>
+    {
+        let agent = Agent::new(
+            Arc::new(crate::db::Db::new(":memory:").await?),
+            Arc::new(crate::Transcoder::new()),
+            Arc::new(RwLock::new(crate::config::Config::default())),
+            HardwareState::new(None),
+            Arc::new(crate::db::EventChannels::default()),
+            true,
+        )
+        .await;
+        agent.set_boot_analyzing(true);
+        assert!(agent.analysis_blocks_encodes().await);
+        *agent.engine_mode.write().await = crate::config::EngineMode::Throughput;
+        assert!(!agent.analysis_blocks_encodes().await);
         Ok(())
     }
 
