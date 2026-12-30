@@ -8,7 +8,7 @@ import { showToast } from "../lib/toast";
 import ConfirmDialog from "./ui/ConfirmDialog";
 import Modal from "./ui/Modal";
 import { withErrorBoundary } from "./ErrorBoundary";
-import type { Job, TabType, SortField, CountMessageResponse, SavedJobView } from "./jobs/types";
+import type { EncodeBaseline, Job, TabType, SortField, CountMessageResponse, SavedJobView } from "./jobs/types";
 import { formatJobActionError, isJobActive } from "./jobs/types";
 import { useJobSSE } from "./jobs/useJobSSE";
 import { JobsToolbar } from "./jobs/JobsToolbar";
@@ -294,7 +294,7 @@ function JobManager() {
     };
     const menuRef = useRef<HTMLDivElement | null>(null);
     const searchInputRef = useRef<HTMLInputElement | null>(null);
-    const encodeStartTimes = useRef<Map<number, number>>(new Map());
+    const encodeStartTimes = useRef<Map<number, EncodeBaseline>>(new Map());
     const focusedJobIdRef = useRef<number | null>(null);
     const refreshFocusedJobRef = useRef<() => Promise<void>>(async () => undefined);
     const [tick, setTick] = useState(0);
@@ -534,8 +534,13 @@ function JobManager() {
             }
 
             encodingJobIds.add(job.id);
-            if (!encodeStartTimes.current.has(job.id)) {
-                encodeStartTimes.current.set(job.id, now);
+            const baseline = encodeStartTimes.current.get(job.id);
+            // A sudden jump is a resumed encode picking up its finished part,
+            // not speed: measure from there.
+            if (!baseline || Math.abs(job.progress - baseline.latest) > 5) {
+                encodeStartTimes.current.set(job.id, { atMs: now, progress: job.progress, latest: job.progress });
+            } else {
+                baseline.latest = job.progress;
             }
         }
 

@@ -17,6 +17,14 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Progress moves steadily through long files. It used to stand still for a
+  10-minute segment and then jump, because FFmpeg's position was measured
+  against the whole file instead of the segment.
+- Time estimates follow the pace the page has seen, also after a reload, and
+  the queue estimate weighs files by resolution and length instead of counting
+  every file the same.
+- A finished encode is no longer lost to "database is locked": saving its
+  result is tried again for up to a minute.
 - 8-bit AV1 files are no longer re-encoded to AV1.
 - A job cancelled while the library is being analyzed stays cancelled. The
   analysis pass used to put it back in the queue.

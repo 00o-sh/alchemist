@@ -306,11 +306,15 @@ impl Db {
             .execute(&self.pool)
             .await?
         } else {
-            sqlx::query("UPDATE jobs SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+            super::retry_while_busy(|| {
+                sqlx::query(
+                    "UPDATE jobs SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                )
                 .bind(status)
                 .bind(id)
                 .execute(&self.pool)
-                .await?
+            })
+            .await?
         };
 
         if result.rows_affected() == 0 {

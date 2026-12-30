@@ -852,14 +852,14 @@ impl AsyncExecutionObserver for ResumeSegmentObserver {
     async fn on_progress(
         &self,
         progress: crate::media::ffmpeg::FFmpegProgress,
-        total_duration: f64,
+        _total_duration: f64,
     ) {
-        let segment_total = if total_duration > 0.0 {
-            total_duration
-        } else {
-            self.segment_duration_secs
-        };
-        let segment_pct = progress.percentage(segment_total).clamp(0.0, 100.0);
+        // The caller passes the whole file's length, but FFmpeg counts from the
+        // start of the segment. Dividing by the file's length left the job at
+        // the segment's start until the whole segment was done.
+        let segment_pct = progress
+            .percentage(self.segment_duration_secs)
+            .clamp(0.0, 100.0);
         let completed_secs =
             self.segment_start_secs + (segment_pct / 100.0) * self.segment_duration_secs;
         let overall_pct = if self.total_duration_secs > 0.0 {
@@ -5284,6 +5284,37 @@ mod tests {
         assert!(db.get_job_failure_explanation(job.id).await?.is_some());
 
         let _ = std::fs::remove_dir_all(temp_root);
+        let _ = std::fs::remove_file(db_path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn segment_progress_moves_through_the_segment() -> anyhow::Result<()> {
+        let db_path = std::env::temp_dir().join(format!(
+            "alchemist_segment_progress_{}.db",
+            rand::random::<u64>()
+        ));
+        let db = Arc::new(Db::new(db_path.to_string_lossy().as_ref()).await?);
+        let pipeline = test_pipeline(db.clone(), false);
+        let mut events = pipeline.event_channels.jobs.subscribe();
+        // The third 10-minute segment of a 100-minute film, half done.
+        let observer = ResumeSegmentObserver::new(
+            1,
+            db,
+            pipeline.event_channels.clone(),
+            1200.0,
+            600.0,
+            6000.0,
+        );
+        let half = crate::media::ffmpeg::FFmpegProgress {
+            time_seconds: 300.0,
+            ..Default::default()
+        };
+        AsyncExecutionObserver::on_progress(&observer, half, 6000.0).await;
+        let Ok(crate::db::JobEvent::Progress { percentage, .. }) = events.try_recv() else {
+            panic!("expected a progress event");
+        };
+        assert!((percentage - 25.0).abs() < 0.01, "got {percentage}");
         let _ = std::fs::remove_file(db_path);
         Ok(())
     }

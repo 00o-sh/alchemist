@@ -2,7 +2,7 @@ import { Inbox, MoreHorizontal } from "lucide-react";
 import { useRef } from "react";
 import type { RefObject, MutableRefObject } from "react";
 import type React from "react";
-import type { Job, ConfirmConfig } from "./types";
+import type { EncodeBaseline, Job, ConfirmConfig } from "./types";
 import { isJobActive, retryCountdown } from "./types";
 import { normalizeDecisionExplanation } from "./JobExplanations";
 import TimeDisplay from "../ui/TimeDisplay";
@@ -15,7 +15,7 @@ interface JobsTableProps {
     selected: Set<number>;
     focusedJobId: number | null;
     tick: number;
-    encodeStartTimes: MutableRefObject<Map<number, number>>;
+    encodeStartTimes: MutableRefObject<Map<number, EncodeBaseline>>;
     menuJobId: number | null;
     menuPosition: { x: number; y: number } | null;
     menuRef: RefObject<HTMLDivElement | null>;
@@ -33,18 +33,19 @@ interface JobsTableProps {
 
 const RUNNING_STATUSES = ["encoding", "analyzing", "remuxing"];
 
-function calcEta(encodeStartTimes: MutableRefObject<Map<number, number>>, jobId: number, progress: number): string | null {
-    if (progress <= 0 || progress >= 100) return null;
-    const startMs = encodeStartTimes.current.get(jobId);
-    if (!startMs) return null;
-    const elapsedMs = Date.now() - startMs;
-    const totalMs = elapsedMs / (progress / 100);
-    const remainingMs = totalMs - elapsedMs;
-    const remainingSecs = Math.round(remainingMs / 1000);
-    if (remainingSecs < 0) return null;
+/** Time left at the pace since this page first saw the encode. */
+function calcEta(baselines: MutableRefObject<Map<number, EncodeBaseline>>, jobId: number, progress: number): string | null {
+    const baseline = baselines.current.get(jobId);
+    if (!baseline || progress >= 100) return null;
+    const elapsedMs = Date.now() - baseline.atMs;
+    const done = progress - baseline.progress;
+    // Too little to go on yet: a short glimpse gives wild numbers.
+    if (elapsedMs < 20_000 || done < 0.5) return null;
+    const remainingSecs = Math.round(((100 - progress) * elapsedMs) / done / 1000);
     if (remainingSecs < 60) return `about ${remainingSecs}s left`;
     const mins = Math.ceil(remainingSecs / 60);
-    return `about ${mins} min left`;
+    if (mins < 90) return `about ${mins} min left`;
+    return `about ${(mins / 60).toFixed(1)} h left`;
 }
 
 export function fileName(path: string): string {
@@ -80,7 +81,7 @@ function menuItemClass(danger = false) {
 function StatusDetail({ job, tick, encodeStartTimes }: {
     job: Job;
     tick: number;
-    encodeStartTimes: MutableRefObject<Map<number, number>>;
+    encodeStartTimes: MutableRefObject<Map<number, EncodeBaseline>>;
 }) {
     void tick;
     const parts: string[] = [];
