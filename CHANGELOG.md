@@ -28,6 +28,8 @@ All notable changes to this project will be documented in this file.
   queued again at a better setting, behind all other jobs of its priority.
   `[quality] max_quality_retries` (2) sets how often; 0 turns both off. This
   adds a database migration.
+- **Picture check of MP4 files.** Every MP4 scored far too low, because about a
+  third of its frames were compared with the frame before.
 - **Films that end without sound.** The check before an original is deleted no
   longer refuses a film whose own sound stops well before the picture does.
 

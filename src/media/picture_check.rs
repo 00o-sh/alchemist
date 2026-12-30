@@ -201,10 +201,12 @@ impl PictureCheck<'_> {
 }
 
 /// Filter chain keeping `count` frames from `first` on, numbered afresh so that
-/// both sides pair up by position and not by rounded timestamps.
+/// both sides pair up by position and not by rounded timestamps. The time base
+/// is the same for both too: numbers that are rounded to the one of an MP4 on
+/// one side and of a Matroska file on the other pair up the wrong frames.
 fn pick_frames(first: usize, count: usize) -> String {
     format!(
-        "trim=start_frame={first}:end_frame={},setpts=N/24/TB",
+        "trim=start_frame={first}:end_frame={},settb=1/24,setpts=N",
         first + count
     )
 }
@@ -521,6 +523,28 @@ mod tests {
         assert!(good.lowest() > 95.0, "{good:?}");
         assert!(bad.map_err(anyhow::Error::msg)?.average() < 70.0);
         assert!(missing.is_err());
+        Ok(())
+    }
+
+    /// MP4 and Matroska round the times of their frames differently.
+    #[tokio::test]
+    async fn an_mp4_source_is_compared_frame_by_frame() -> anyhow::Result<()> {
+        if scoring_ffmpeg().await.is_none() {
+            eprintln!("skipped: no FFmpeg with libvmaf ({SCORING_FFMPEG_ENV} can name one)");
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("alchemist_mp4_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let (source, copy) = (dir.join("source.mp4"), dir.join("copy.mkv"));
+        run_ffmpeg(
+            &["-f", "lavfi", "-i", SCENE, "-c:v", "libx264", "-crf", "12"],
+            &source,
+        )?;
+        run_ffmpeg(&["-i", &source.to_string_lossy(), "-c", "copy"], &copy)?;
+        let scores = check(&source, &copy).run().await;
+        std::fs::remove_dir_all(&dir)?;
+        let scores = scores.map_err(anyhow::Error::msg)?;
+        assert!(scores.lowest() > 95.0, "{scores:?}");
         Ok(())
     }
 

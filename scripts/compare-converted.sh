@@ -32,7 +32,8 @@ tracks() {
         $1 == "TAG:language" { l = $2 }
         END { out() }'
 }
-pick() { echo "trim=start_frame=$1:end_frame=$(($1 + $2)),setpts=N/24/TB"; }
+# One time base for both files, or an MP4 and an MKV pair up the wrong frames.
+pick() { echo "trim=start_frame=$1:end_frame=$(($1 + $2)),settb=1/24,setpts=N"; }
 
 # score ENCODED ORIGINAL START FRAMES
 score() {
