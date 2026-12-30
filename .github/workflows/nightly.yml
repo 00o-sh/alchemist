@@ -19,6 +19,8 @@ env:
 
 jobs:
   ci-gate:
+    # Publishes under bybrooklyn/alchemist, which only that repository can do.
+    if: github.repository == 'bybrooklyn/alchemist'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -57,6 +59,8 @@ jobs:
         run: python3 scripts/check_api_contract.py
 
   compute-meta:
+    # Publishes under bybrooklyn/alchemist, which only that repository can do.
+    if: github.repository == 'bybrooklyn/alchemist'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

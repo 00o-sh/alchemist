@@ -33,6 +33,8 @@ env:
 
 jobs:
   docker:
+    # Publishes under bybrooklyn/alchemist, which only that repository can do.
+    if: github.repository == 'bybrooklyn/alchemist'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
