@@ -1,5 +1,13 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["github>unabandoned/renovate-config", "customManagers:githubActionsVersions"],
-  "forkProcessing": "enabled"
+  "forkProcessing": "enabled",
+  "packageRules": [
+    {
+      "description": "astro check does not support TypeScript 7 yet. Type checking itself runs on the typescript7 alias, which is not held back.",
+      "matchDepNames": ["typescript"],
+      "matchFileNames": ["web/package.json"],
+      "allowedVersions": "<7"
+    }
+  ]
 }

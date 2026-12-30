@@ -135,10 +135,7 @@ where
         trusted_proxies,
         ignored_forwarding_warned: AtomicBool::new(false),
         setup_token: None,
-        metrics: Arc::new(match crate::server::metrics::AlchemistMetrics::new() {
-            Ok(metrics) => metrics,
-            Err(err) => panic!("metrics registry must initialize in tests: {err}"),
-        }),
+        metrics: Arc::new(crate::server::metrics::AlchemistMetrics::new()),
     });
 
     Ok((state.clone(), app_router(state), config_path, db_path))
@@ -2116,6 +2113,14 @@ async fn metrics_gate_refuses_requests_forwarded_by_an_unlisted_proxy()
         ))
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
+    let metrics = body_text(response).await;
+    for expected in [
+        "alchemist_completed_jobs_total 0",
+        "alchemist_bytes_saved_total 0",
+        "# EOF",
+    ] {
+        assert!(metrics.contains(expected), "{metrics}");
+    }
 
     cleanup_paths(&[config_path, db_path]);
     Ok(())

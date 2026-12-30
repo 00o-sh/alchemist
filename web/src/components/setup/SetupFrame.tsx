@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertCircle, ArrowRight } from "lucide-react";
-import clsx from "clsx";
+import { twJoin } from "tailwind-merge";
 import { SETUP_STEP_COUNT } from "./constants";
 
 interface SetupFrameProps {
@@ -80,7 +80,7 @@ export default function SetupFrame({ step, configMutable, canComplete, error, su
                             type="button"
                             onClick={onBack}
                             disabled={step === 1 || submitting}
-                            className={clsx(
+                            className={twJoin(
                                 "rounded-md px-4 py-2 text-sm transition-colors",
                                 step === 1
                                     ? "invisible"

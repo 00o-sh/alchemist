@@ -1,6 +1,6 @@
 import { motion } from "framer-motion";
 import { AlertCircle, Plus, Trash2 } from "lucide-react";
-import clsx from "clsx";
+import { twJoin } from "tailwind-merge";
 import { DEFAULT_NOTIFICATION_DRAFT, EVENT_OPTIONS, WEEKDAY_OPTIONS } from "./constants";
 import { LabeledInput, LabeledSelect, Notice, ToggleRow, SectionHeader, StepHeader } from "./SetupControls";
 import type { HardwareInfo, NotificationTargetConfig, ScheduleWindowConfig, SetupSettings } from "./types";
@@ -62,7 +62,7 @@ export default function RuntimeStep({
     const removeButton =
         "inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] text-status-error hover:bg-status-error/10";
     const chip = (selected: boolean) =>
-        clsx(
+        twJoin(
             "rounded-md border px-2.5 py-1.5 text-[13px] transition-colors disabled:cursor-not-allowed disabled:opacity-50",
             selected
                 ? "border-helios-solar bg-helios-solar/10 text-helios-ink"

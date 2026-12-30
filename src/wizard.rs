@@ -193,7 +193,7 @@ impl ConfigWizard {
         {
             let password_hash = hash_password(&password)?;
             db.create_user(&username, &password_hash).await?;
-            println!("✅ Admin user '{}' created", username);
+            println!("✅ Admin user created");
         }
 
         println!("\n✅ Configuration saved to {}", config_path.display());
