@@ -22,6 +22,13 @@ All notable changes to this project will be documented in this file.
   10-second clips instead of the whole film, lined up with the source frame by
   frame. `min_clip_vmaf_score` (80) sets the lowest score for any one clip.
 
+- **Better quality where a film needs it.** With the picture check on, short
+  test clips pick the quality setting before a whole file is encoded. If the
+  finished encode still scores too low, the original is kept and the file is
+  queued again at a better setting, behind all other jobs of its priority.
+  `[quality] max_quality_retries` (2) sets how often; 0 turns both off. This
+  adds a database migration.
+
 - **The whole API over MCP.** `alchemist_api_read` and `alchemist_api_change`
   reach every REST operation the other tools do not cover, such as library
   intelligence, all settings, health checks and re-checking skipped files.
@@ -51,6 +58,8 @@ All notable changes to this project will be documented in this file.
   every file the same.
 - A finished encode is no longer lost to "database is locked": saving its
   result is tried again for up to a minute.
+- `alchemist run` waits for the last job's clean-up. It used to exit as soon as
+  the output was in place, which could leave the source and temporary files.
 - 8-bit AV1 files are no longer re-encoded to AV1.
 - A job cancelled while the library is being analyzed stays cancelled. The
   analysis pass used to put it back in the queue.

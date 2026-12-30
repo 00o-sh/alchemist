@@ -12,6 +12,7 @@ interface SettingsBundleResponse {
             min_vmaf_score: number;
             min_clip_vmaf_score: number;
             revert_on_low_quality: boolean;
+            max_quality_retries?: number;
         };
         [key: string]: unknown;
     };
@@ -120,6 +121,20 @@ export default function QualitySettings() {
                         />
                     </div>
                 ))}
+                <div className="space-y-1.5">
+                    <label htmlFor="quality-retries" className="block text-sm text-helios-slate">Tries at better quality</label>
+                    <input
+                        id="quality-retries"
+                        type="number"
+                        min="0"
+                        max="5"
+                        step="1"
+                        value={quality.max_quality_retries ?? 2}
+                        onChange={(e) => setQuality({ max_quality_retries: Math.min(5, Math.max(0, parseInt(e.target.value, 10) || 0)) })}
+                        className="w-full max-w-[10rem] rounded-md border border-helios-line bg-helios-main px-3 py-2 text-sm text-helios-ink outline-none focus:border-helios-solar"
+                    />
+                    <p className="text-[13px] text-helios-slate">A file that scores too low goes to the end of the queue and is encoded again at better quality. Short test clips pick the setting first. 0 turns both off.</p>
+                </div>
             </section>
 
             <div className="flex justify-end border-t border-helios-line/80 pt-4">

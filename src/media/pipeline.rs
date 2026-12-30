@@ -637,6 +637,71 @@ fn oversize_projection(
     (already_over || clearly_over).then_some(projected as u64)
 }
 
+/// How much lower (better) each further quality setting is.
+const QUALITY_STEP: u8 = 4;
+/// No setting below this: the file would hardly get smaller.
+const BEST_QUALITY: u8 = 10;
+/// Settings tried on test clips before a file is given up on.
+const QUALITY_TEST_ROUNDS: usize = 4;
+
+/// What the test clips say about a file.
+enum QualityTest {
+    /// Encode with this offset.
+    Offset(u8),
+    /// Even the best setting tried scores too low. Holds the decision reason.
+    TooLow(String),
+}
+
+/// The setting `offset` better than planned, or `None` where that is unknown:
+/// with a fixed bitrate, or VideoToolbox, whose scale runs the other way.
+fn better_quality(plan: &TranscodePlan, offset: u8) -> Option<RateControl> {
+    if plan.is_remux
+        || matches!(
+            plan.encoder?,
+            Encoder::Av1Videotoolbox | Encoder::HevcVideotoolbox | Encoder::H264Videotoolbox
+        )
+    {
+        return None;
+    }
+    let better = |value: u8| value.saturating_sub(offset).max(BEST_QUALITY.min(value));
+    match plan.rate_control.as_ref()? {
+        RateControl::Crf { value } => Some(RateControl::Crf {
+            value: better(*value),
+        }),
+        RateControl::Cq { value } => Some(RateControl::Cq {
+            value: better(*value),
+        }),
+        RateControl::QsvQuality { value } => Some(RateControl::QsvQuality {
+            value: better(*value),
+        }),
+        RateControl::Bitrate { .. } => None,
+    }
+}
+
+/// Whether the encode is meant to look like the source.
+fn picture_is_comparable(plan: &TranscodePlan) -> bool {
+    !plan.filters.iter().any(|step| {
+        matches!(
+            step,
+            FilterStep::Tonemap { .. }
+                | FilterStep::SubtitleBurn { .. }
+                | FilterStep::Scale { .. }
+                | FilterStep::Custom { .. }
+        )
+    })
+}
+
+/// The scores a picture has to reach: on average and for any one clip.
+fn picture_minimums(config: &crate::config::Config) -> (f64, f64) {
+    (
+        config
+            .quality
+            .min_vmaf_score
+            .max(config.transcode.vmaf_min_score.unwrap_or(0.0)),
+        config.quality.min_clip_vmaf_score,
+    )
+}
+
 struct FinalizeJobContext<'a> {
     output_path: &'a Path,
     temp_output_path: &'a Path,
@@ -2683,31 +2748,91 @@ impl Pipeline {
         );
 
         let encode_started_at = chrono::Utc::now();
-        let execution_result = match self
-            .execute_resumable_transcode(
-                &job,
-                &plan,
-                metadata,
-                &temp_output_path,
-                (!bypass_quality_gates)
-                    .then_some(config_snapshot.transcode.size_reduction_threshold),
-            )
-            .await
-        {
-            Ok(Some(SegmentedEncode::Finished(result))) => Ok(result),
-            Ok(Some(SegmentedEncode::NotSmaller(reason))) => {
-                cleanup_temp_subtitle_output(job.id, &plan).await;
-                self.record_job_decision(job.id, "skip", &reason).await;
-                if let Err(err) = self
-                    .update_job_state(job.id, crate::db::JobState::Skipped)
+        // Cancelled, or interrupted by a shutdown, while testing.
+        let mut quality_test_stopped = false;
+        if !bypass_quality_gates && !plan.is_remux {
+            let mut quality = match self.db.quality_state(job.id).await {
+                Ok(quality) => quality,
+                Err(err) => {
+                    tracing::warn!(job_id = job.id, "Failed to read the quality state: {err}");
+                    crate::db::QualityState::default()
+                }
+            };
+            if config_snapshot.quality.enable_vmaf
+                && config_snapshot.quality.max_quality_retries > 0
+                && !quality.tested
+                && !self.dry_run
+                && picture_is_comparable(&plan)
+                && better_quality(&plan, 0).is_some()
+            {
+                match self
+                    .test_quality(&job, &plan, metadata, &config_snapshot, quality)
                     .await
                 {
-                    tracing::warn!(job_id = job.id, "Failed to update job state: {err}");
+                    Ok(Ok(QualityTest::Offset(offset))) => {
+                        quality.offset = offset;
+                        if let Err(err) = self.db.set_tested_quality(job.id, offset).await {
+                            tracing::warn!(job_id = job.id, "Failed to save the quality: {err}");
+                        }
+                    }
+                    Ok(Ok(QualityTest::TooLow(reason))) => {
+                        cleanup_temp_subtitle_output(job.id, &plan).await;
+                        self.record_job_decision(job.id, "skip", &reason).await;
+                        if let Err(err) = self
+                            .update_job_state(job.id, crate::db::JobState::Skipped)
+                            .await
+                        {
+                            tracing::warn!(job_id = job.id, "Failed to update job state: {err}");
+                        }
+                        return Ok(());
+                    }
+                    // Not a reason to give up: the finished encode is checked.
+                    Ok(Err(problem)) => {
+                        let message = format!("Quality test not possible: {problem}.");
+                        tracing::warn!(job_id = job.id, "{message}");
+                        self.record_job_log(job.id, "warn", &message).await;
+                    }
+                    Err(crate::error::AlchemistError::Cancelled) => quality_test_stopped = true,
+                    Err(err) => {
+                        tracing::warn!(job_id = job.id, "Quality test failed: {err}");
+                    }
                 }
-                return Ok(());
             }
-            Ok(None) => executor.execute(&job, &plan, &analysis).await,
-            Err(err) => Err(err),
+            if quality.offset > 0
+                && let Some(better) = better_quality(&plan, quality.offset)
+            {
+                plan.rate_control = Some(better);
+            }
+        }
+        let execution_result = if quality_test_stopped {
+            Err(crate::error::AlchemistError::Cancelled)
+        } else {
+            match self
+                .execute_resumable_transcode(
+                    &job,
+                    &plan,
+                    metadata,
+                    &temp_output_path,
+                    (!bypass_quality_gates)
+                        .then_some(config_snapshot.transcode.size_reduction_threshold),
+                )
+                .await
+            {
+                Ok(Some(SegmentedEncode::Finished(result))) => Ok(result),
+                Ok(Some(SegmentedEncode::NotSmaller(reason))) => {
+                    cleanup_temp_subtitle_output(job.id, &plan).await;
+                    self.record_job_decision(job.id, "skip", &reason).await;
+                    if let Err(err) = self
+                        .update_job_state(job.id, crate::db::JobState::Skipped)
+                        .await
+                    {
+                        tracing::warn!(job_id = job.id, "Failed to update job state: {err}");
+                    }
+                    return Ok(());
+                }
+                Ok(None) => executor.execute(&job, &plan, &analysis).await,
+                Err(err) => Err(err),
+            }
         };
 
         // One-time CPU fallback: a hardware encoder that fails to *open* its
@@ -3130,6 +3255,188 @@ impl Pipeline {
         }
     }
 
+    /// Encodes short test clips to find the first quality setting whose picture
+    /// scores high enough. A file tried for the first time is tested in three
+    /// places; one that scored too low before in all five of the final check.
+    async fn test_quality(
+        &self,
+        job: &Job,
+        plan: &TranscodePlan,
+        metadata: &MediaMetadata,
+        config: &crate::config::Config,
+        state: crate::db::QualityState,
+    ) -> Result<std::result::Result<QualityTest, String>> {
+        let dir = resume_temp_dir_for(
+            Path::new(&job.output_path),
+            job.id,
+            config.files.scratch_dir.as_deref(),
+        );
+        tokio::fs::create_dir_all(&dir).await?;
+        let sample = dir.join("quality-test.mkv");
+        let outcome = self
+            .test_quality_in(job, plan, metadata, config, state, &sample)
+            .await;
+        let _ = tokio::fs::remove_file(&sample).await;
+        // Goes only if it is empty: it may hold segments to resume from.
+        let _ = tokio::fs::remove_dir(&dir).await;
+        outcome
+    }
+
+    async fn test_quality_in(
+        &self,
+        job: &Job,
+        plan: &TranscodePlan,
+        metadata: &MediaMetadata,
+        config: &crate::config::Config,
+        state: crate::db::QualityState,
+        sample: &Path,
+    ) -> Result<std::result::Result<QualityTest, String>> {
+        let (min_average, min_clip) = picture_minimums(config);
+        let input = Path::new(&job.input_path);
+        let check = crate::media::picture_check::PictureCheck {
+            source: input,
+            source_video_stream_index: metadata.video_stream_index,
+            encoded: sample,
+            duration_secs: metadata.duration_secs,
+            fps: metadata.fps,
+            segment_secs: resume_segment_length_secs() as f64,
+        };
+        let mut starts = check.starts();
+        if starts.is_empty() {
+            return Ok(Err("the length is unknown or too short".to_string()));
+        }
+        if state.retries == 0 && starts.len() == 5 {
+            starts = vec![starts[0], starts[2], starts[4]];
+        }
+        let hardware_info = self.hardware_state.snapshot().await;
+        let mut offset = state.offset;
+        let mut last_setting = None;
+        let mut result = None;
+        for _ in 0..QUALITY_TEST_ROUNDS {
+            let Some(setting) = better_quality(plan, offset) else {
+                return Ok(Err(
+                    "this encoder has no quality setting to change".to_string()
+                ));
+            };
+            if last_setting.as_ref() == Some(&setting) {
+                break;
+            }
+            let clip_plan = TranscodePlan {
+                rate_control: Some(setting.clone()),
+                audio: AudioStreamPlan::Drop,
+                subtitles: SubtitleStreamPlan::Drop,
+                container: "mkv".to_string(),
+                output_path: Some(sample.to_path_buf()),
+                ..plan.clone()
+            };
+            let mut scores = Vec::with_capacity(starts.len());
+            for start in &starts {
+                if self.should_stop_job(job.id).await? {
+                    return Err(crate::error::AlchemistError::Cancelled);
+                }
+                let _ = tokio::fs::remove_file(sample).await;
+                let encoded = self
+                    .orchestrator
+                    .transcode_media(crate::orchestrator::TranscodeRequest {
+                        job_id: Some(job.id),
+                        input,
+                        output: sample,
+                        hw_info: hardware_info.as_ref(),
+                        dry_run: false,
+                        metadata,
+                        plan: &clip_plan,
+                        observer: None,
+                        clip_start_seconds: Some(*start),
+                        clip_duration_seconds: Some(crate::media::picture_check::TEST_CLIP_SECS),
+                    })
+                    .await;
+                match encoded {
+                    Ok(()) => {}
+                    Err(err @ crate::error::AlchemistError::Cancelled) => return Err(err),
+                    Err(err) => return Ok(Err(format!("a test clip did not encode: {err}"))),
+                }
+                match check.score_test_clip(*start).await {
+                    Ok(score) => scores.push(score),
+                    Err(problem) => return Ok(Err(problem)),
+                }
+            }
+            let average = scores.iter().sum::<f64>() / scores.len() as f64;
+            let lowest = scores.iter().copied().fold(f64::INFINITY, f64::min);
+            let message = format!(
+                "Quality test at {}: VMAF {average:.1} on average, {lowest:.1} at the lowest, over {} clip(s).",
+                crate::media::plan_preview::format_rate_control(&setting),
+                scores.len()
+            );
+            tracing::info!(job_id = job.id, "{message}");
+            self.record_job_log(job.id, "info", &message).await;
+            if average >= min_average && lowest >= min_clip {
+                return Ok(Ok(QualityTest::Offset(offset)));
+            }
+            result = Some(if average < min_average {
+                ("vmaf", average, min_average)
+            } else {
+                ("vmaf_lowest_clip", lowest, min_clip)
+            });
+            last_setting = Some(setting);
+            // Far off: skip a step.
+            let step = if min_average - average > 8.0 { 2 } else { 1 };
+            offset = offset.saturating_add(QUALITY_STEP * step);
+        }
+        Ok(match result {
+            Some((metric, score, threshold)) => Ok(QualityTest::TooLow(format!(
+                "quality_below_threshold|metric={metric},score={score:.1},threshold={threshold:.1},tested_on_clips=true"
+            ))),
+            None => Err("no quality setting was tried".to_string()),
+        })
+    }
+
+    /// Queues a job whose picture scored too low again at a better setting,
+    /// behind the others. False when it has had its tries, or cannot do better.
+    async fn retry_at_better_quality(
+        &self,
+        job_id: i64,
+        planned: &TranscodePlan,
+        config: &crate::config::Config,
+        score: f64,
+    ) -> Result<bool> {
+        if self.should_stop_job(job_id).await? {
+            return Ok(false);
+        }
+        let state = self.db.quality_state(job_id).await?;
+        if state.retries >= i64::from(config.quality.max_quality_retries) {
+            return Ok(false);
+        }
+        // `planned` already carries the current offset.
+        let Some(next) = better_quality(planned, QUALITY_STEP) else {
+            return Ok(false);
+        };
+        if planned.rate_control.as_ref() == Some(&next) {
+            return Ok(false);
+        }
+        self.purge_resume_session_state(job_id).await?;
+        if !self
+            .db
+            .requeue_for_quality(job_id, state.offset.saturating_add(QUALITY_STEP))
+            .await?
+        {
+            return Ok(false);
+        }
+        let quality = crate::media::plan_preview::format_rate_control(&next);
+        let message = format!(
+            "The picture scored {score:.1}, too low. The original is kept, and the file is queued again at better quality ({quality}), behind the other jobs."
+        );
+        tracing::info!(job_id, "{message}");
+        self.record_job_log(job_id, "info", &message).await;
+        self.record_job_decision(
+            job_id,
+            "requeue",
+            &format!("quality_retry|score={score:.1},quality={quality}"),
+        )
+        .await;
+        self.announce_job_state(job_id, crate::db::JobState::Queued);
+        Ok(true)
+    }
+
     /// Scores the encode against its source, or says why that is not possible.
     async fn check_picture(
         &self,
@@ -3137,15 +3444,7 @@ impl Pipeline {
         encoded: &Path,
         context: &FinalizeJobContext<'_>,
     ) -> std::result::Result<crate::media::picture_check::PictureScore, String> {
-        if context.plan.filters.iter().any(|step| {
-            matches!(
-                step,
-                FilterStep::Tonemap { .. }
-                    | FilterStep::SubtitleBurn { .. }
-                    | FilterStep::Scale { .. }
-                    | FilterStep::Custom { .. }
-            )
-        }) {
+        if !picture_is_comparable(context.plan) {
             return Err("the encode changes the picture on purpose".to_string());
         }
         crate::media::picture_check::PictureCheck {
@@ -3250,26 +3549,35 @@ impl Pipeline {
                     tracing::info!(job_id, "{summary}");
                     self.record_job_log(job_id, "info", &summary).await;
 
-                    if let Some(threshold) = config.transcode.vmaf_min_score
-                        && average < threshold
+                    let (min_average, min_clip) = picture_minimums(&config);
+                    let failed = if average < min_average {
+                        Some(("vmaf", average, min_average))
+                    } else if lowest < min_clip {
+                        Some(("vmaf_lowest_clip", lowest, min_clip))
+                    } else {
+                        None
+                    };
+                    let strict = config
+                        .transcode
+                        .vmaf_min_score
+                        .filter(|threshold| average < *threshold);
+                    if let Some((_, score, _)) = failed
+                        && (config.quality.revert_on_low_quality || strict.is_some())
+                        && self
+                            .retry_at_better_quality(job_id, context.plan, &config, score)
+                            .await?
                     {
+                        let _ = std::fs::remove_file(context.temp_output_path);
+                        cleanup_temp_subtitle_output(job_id, context.plan).await;
+                        return Ok(());
+                    }
+                    if let Some(threshold) = strict {
                         let _ = std::fs::remove_file(context.temp_output_path);
                         cleanup_temp_subtitle_output(job_id, context.plan).await;
                         return Err(crate::error::AlchemistError::QualityCheckFailed(format!(
                             "VMAF score {average:.1} fell below the minimum threshold of {threshold:.1}. The original file has been preserved."
                         )));
                     }
-                    let failed = if average < config.quality.min_vmaf_score {
-                        Some(("vmaf", average, config.quality.min_vmaf_score))
-                    } else if lowest < config.quality.min_clip_vmaf_score {
-                        Some((
-                            "vmaf_lowest_clip",
-                            lowest,
-                            config.quality.min_clip_vmaf_score,
-                        ))
-                    } else {
-                        None
-                    };
                     if let Some((metric, score, threshold)) = failed {
                         if config.quality.revert_on_low_quality {
                             tracing::warn!(
@@ -5589,6 +5897,9 @@ mod tests {
         let temp_output = temp_output_path_for(&output, job_id);
         make_test_video(40, encode_crf, &temp_output)?;
 
+        db.update_job_status(job_id, crate::db::JobState::Encoding)
+            .await?;
+
         let pipeline = test_pipeline(db.clone(), false);
         pipeline.config.write().await.quality.enable_vmaf = true;
         let analysis = FfmpegAnalyzer.analyze(&input).await?;
@@ -5646,6 +5957,147 @@ mod tests {
         Ok(())
     }
 
+    /// A job for a grainy test film, being encoded, with the picture check on.
+    async fn quality_retry_fixture(
+        root: &Path,
+        source_crf: u8,
+    ) -> anyhow::Result<(Arc<Db>, Pipeline, Job)> {
+        std::fs::create_dir_all(root)?;
+        let input = root.join("film.mkv");
+        make_test_video(40, source_crf, &input)?;
+        let db = Arc::new(Db::new(root.join("test.db").to_string_lossy().as_ref()).await?);
+        db.enqueue_job(
+            &input,
+            &root.join("film-alchemist.mkv"),
+            SystemTime::UNIX_EPOCH,
+        )
+        .await?;
+        let job = db
+            .get_job_by_input_path(input.to_string_lossy().as_ref())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing queued job"))?;
+        db.update_job_status(job.id, crate::db::JobState::Encoding)
+            .await?;
+        let pipeline = test_pipeline(db.clone(), false);
+        pipeline.config.write().await.quality.enable_vmaf = true;
+        Ok((db, pipeline, job))
+    }
+
+    #[tokio::test]
+    async fn a_low_score_is_retried_behind_the_other_jobs_until_the_tries_are_used_up()
+    -> anyhow::Result<()> {
+        if !ffmpeg_ready() {
+            return Ok(());
+        }
+        let root = std::env::temp_dir().join(format!("alchemist_retry_{}", rand::random::<u64>()));
+        let (db, pipeline, job) = quality_retry_fixture(&root, 20).await?;
+        let config = pipeline.config.read().await.clone();
+        for name in ["later.mkv", "latest.mkv"] {
+            db.enqueue_job(
+                &root.join(name),
+                &root.join(format!("out-{name}")),
+                SystemTime::UNIX_EPOCH,
+            )
+            .await?;
+        }
+
+        assert!(
+            pipeline
+                .retry_at_better_quality(job.id, &cpu_h264_plan(26), &config, 86.0)
+                .await?
+        );
+        let state = db.quality_state(job.id).await?;
+        assert_eq!((state.retries, state.offset, state.tested), (1, 4, false));
+        assert_eq!(db.get_queue_position(job.id).await?, Some(3));
+        let mut order = Vec::new();
+        while let Some(next) = db.claim_next_job().await? {
+            order.push(next.input_path);
+        }
+        assert_eq!(order.len(), 3);
+        assert_eq!(order[2], job.input_path, "the retry comes last");
+
+        // It is being worked on again: one more try, then no more.
+        assert!(
+            pipeline
+                .retry_at_better_quality(job.id, &cpu_h264_plan(22), &config, 88.0)
+                .await?
+        );
+        assert_eq!(db.quality_state(job.id).await?.offset, 8);
+        db.claim_next_job().await?;
+        assert!(
+            !pipeline
+                .retry_at_better_quality(job.id, &cpu_h264_plan(18), &config, 89.0)
+                .await?
+        );
+
+        // A restart by hand starts over, a cancelled job stays cancelled.
+        db.update_job_status(job.id, crate::db::JobState::Cancelled)
+            .await?;
+        assert!(!db.requeue_for_quality(job.id, 4).await?);
+        db.restart_failed_jobs().await?;
+        assert_eq!(
+            db.quality_state(job.id).await?,
+            crate::db::QualityState::default()
+        );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn better_quality_goes_down_and_stops() {
+        let value = |crf: u8, offset: u8| match better_quality(&cpu_h264_plan(crf), offset) {
+            Some(RateControl::Crf { value }) => Some(value),
+            _ => None,
+        };
+        assert_eq!(value(26, 0), Some(26));
+        assert_eq!(value(26, 4), Some(22));
+        assert_eq!(value(26, 200), Some(BEST_QUALITY));
+        assert_eq!(value(8, 4), Some(8), "never worse than planned");
+        let videotoolbox = TranscodePlan {
+            encoder: Some(Encoder::H264Videotoolbox),
+            ..cpu_h264_plan(26)
+        };
+        assert!(better_quality(&videotoolbox, 4).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_clips_find_the_setting_before_the_film_is_encoded() -> anyhow::Result<()> {
+        if !ffmpeg_ready() || !crate::media::picture_check::can_score().await {
+            eprintln!("skipped: no FFmpeg with libvmaf");
+            return Ok(());
+        }
+        let root = std::env::temp_dir().join(format!("alchemist_clips_{}", rand::random::<u64>()));
+        let (db, pipeline, job) = quality_retry_fixture(&root, 8).await?;
+        let analysis = FfmpegAnalyzer.analyze(Path::new(&job.input_path)).await?;
+        let state = db.quality_state(job.id).await?;
+        let mut config = pipeline.config.read().await.clone();
+        let mut test = async |crf: u8, minimum: f64| -> anyhow::Result<QualityTest> {
+            config.quality.min_vmaf_score = minimum;
+            pipeline
+                .test_quality(
+                    &job,
+                    &cpu_h264_plan(crf),
+                    &analysis.metadata,
+                    &config,
+                    state,
+                )
+                .await?
+                .map_err(|problem| anyhow::anyhow!(problem))
+        };
+
+        assert!(matches!(test(16, 90.0).await?, QualityTest::Offset(0)));
+        assert!(matches!(test(44, 90.0).await?, QualityTest::Offset(1..)));
+        assert!(matches!(test(51, 99.99).await?, QualityTest::TooLow(_)));
+        let left: Vec<_> = std::fs::read_dir(&root)?
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.contains("resume") || name.contains("quality"))
+            .collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+        drop(pipeline);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn the_picture_check_decides_what_happens_to_the_original() -> anyhow::Result<()> {
         if !ffmpeg_ready() || !crate::media::picture_check::can_score().await {
@@ -5659,8 +6111,8 @@ mod tests {
         );
         assert_eq!(
             finalize_with_picture_check(51, Vec::new()).await?,
-            (true, false, crate::db::JobState::Skipped),
-            "a bad encode is thrown away"
+            (true, false, crate::db::JobState::Queued),
+            "a bad encode is thrown away and tried again later"
         );
         Ok(())
     }

@@ -537,6 +537,16 @@ pub fn decision_from_legacy(action: &str, legacy_reason: &str) -> Explanation {
             Some("Rename the file or folder to a UTF-8 name (on Linux, for example with convmv), then rescan. The renamed file is added as a new job; this entry can be deleted.".to_string()),
             legacy_reason,
         ),
+        "quality_retry" => Explanation::new(
+            ExplanationCategory::Decision,
+            "quality_retry",
+            "Queued again at better quality",
+            "The picture of the finished encode scored too low, so it was thrown away and the original kept. The file waits behind all other jobs of its priority and is then encoded at a better quality setting.".to_string(),
+            Some("Nothing to do. Settings -> Quality sets how often this may happen.".to_string()),
+            legacy_reason,
+        )
+        .with_measured("score", measured.get("score").cloned().unwrap_or(Value::Null))
+        .with_measured("quality", measured.get("quality").cloned().unwrap_or(Value::Null)),
         "quality_below_threshold" => Explanation::new(
             ExplanationCategory::Decision,
             "quality_below_threshold",

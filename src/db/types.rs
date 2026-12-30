@@ -121,6 +121,18 @@ pub struct Job {
     pub source_device: Option<String>,
 }
 
+/// Where a job stands with its quality setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QualityState {
+    /// Times it was queued again because its picture scored too low.
+    pub retries: i64,
+    /// How far below the planned setting to go. Lower means better quality, and
+    /// an offset holds for whichever encoder runs the job.
+    pub offset: u8,
+    /// Test clips already confirmed `offset`.
+    pub tested: bool,
+}
+
 impl Job {
     pub fn input_metadata(&self) -> Option<crate::media::pipeline::MediaMetadata> {
         self.input_metadata_json

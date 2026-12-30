@@ -3080,7 +3080,7 @@ async fn restore_validation_accepts_downloaded_backup_snapshot()
     let payload: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
     assert_eq!(payload["valid"], true);
-    assert_eq!(payload["schema_version"], "18");
+    assert_eq!(payload["schema_version"], "19");
     assert_eq!(payload["min_compatible_version"], "0.2.5");
     assert_eq!(payload["job_count"], 1);
     assert!(payload["migration_count"].as_i64().unwrap_or(0) > 0);

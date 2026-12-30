@@ -312,6 +312,11 @@ impl Agent {
         info!("Engine resumed.");
     }
 
+    /// Jobs being worked on, including the steps after their final state.
+    pub fn jobs_in_flight(&self) -> usize {
+        self.in_flight_jobs.load(Ordering::SeqCst)
+    }
+
     pub fn drain(&self) {
         // Stop accepting new jobs but finish active ones.
         // Sets draining=true. Does NOT set paused=true.

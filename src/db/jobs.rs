@@ -21,6 +21,9 @@ const ENQUEUE_JOB_UPSERT_SQL: &str =
      ON CONFLICT(input_path) DO UPDATE SET
      output_path = excluded.output_path,
      status = CASE WHEN mtime_hash != excluded.mtime_hash THEN 'queued' ELSE status END,
+     quality_retries = CASE WHEN mtime_hash != excluded.mtime_hash THEN 0 ELSE quality_retries END,
+     quality_offset = CASE WHEN mtime_hash != excluded.mtime_hash THEN 0 ELSE quality_offset END,
+     quality_tested = CASE WHEN mtime_hash != excluded.mtime_hash THEN 0 ELSE quality_tested END,
      archived = 0,
      mtime_hash = excluded.mtime_hash,
      source_device = excluded.source_device,
@@ -195,7 +198,7 @@ impl Db {
                         ELSE datetime(updated_at, '+360 minutes')
                     END <= datetime('now')
                )
-             ORDER BY priority DESC, created_at ASC LIMIT 1",
+             ORDER BY priority DESC, quality_retries ASC, created_at ASC LIMIT 1",
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -257,7 +260,7 @@ impl Db {
                             ELSE datetime(updated_at, '+360 minutes')
                         END <= datetime('now')
                    )
-                 ORDER BY priority DESC, created_at ASC LIMIT 1
+                 ORDER BY priority DESC, quality_retries ASC, created_at ASC LIMIT 1
              )
              RETURNING id, input_path, output_path, status, NULL as decision_reason,
                        COALESCE(priority, 0) as priority, COALESCE(CAST(progress AS REAL), 0.0) as progress,
@@ -652,7 +655,7 @@ impl Db {
     pub async fn restart_failed_jobs(&self) -> Result<u64> {
         let result = sqlx::query(
             "UPDATE jobs
-             SET status = 'queued', progress = 0.0, attempt_count = 0, updated_at = CURRENT_TIMESTAMP
+             SET status = 'queued', progress = 0.0, attempt_count = 0, quality_retries = 0, quality_offset = 0, quality_tested = 0, updated_at = CURRENT_TIMESTAMP
              WHERE status IN ('failed', 'cancelled') AND archived = 0",
         )
         .execute(&self.pool)
@@ -907,7 +910,7 @@ impl Db {
             clear_qb.build().execute(&mut *tx).await?;
 
             let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "UPDATE jobs SET status = 'queued', progress = 0.0, attempt_count = 0, updated_at = CURRENT_TIMESTAMP WHERE archived = 0 AND status NOT IN ('analyzing', 'encoding', 'remuxing', 'resuming') AND id IN (",
+                "UPDATE jobs SET status = 'queued', progress = 0.0, attempt_count = 0, quality_retries = 0, quality_offset = 0, quality_tested = 0, updated_at = CURRENT_TIMESTAMP WHERE archived = 0 AND status NOT IN ('analyzing', 'encoding', 'remuxing', 'resuming') AND id IN (",
             );
             let mut separated = qb.separated(", ");
             for id in chunk {
@@ -955,6 +958,9 @@ impl Db {
                  SET status = 'queued',
                      progress = 0.0,
                      attempt_count = 0,
+                     quality_retries = 0,
+                     quality_offset = 0,
+                     quality_tested = 0,
                      updated_at = CURRENT_TIMESTAMP
                  WHERE archived = 0
                    AND id IN (",
@@ -1032,6 +1038,9 @@ impl Db {
              SET status = 'queued',
                  progress = 0.0,
                  attempt_count = 0,
+                 quality_retries = 0,
+                 quality_offset = 0,
+                 quality_tested = 0,
                  updated_at = CURRENT_TIMESTAMP
              WHERE id IN (SELECT id FROM jobs_to_reanalyze)",
         )
@@ -1140,9 +1149,52 @@ impl Db {
 
     /// Returns the 1-based position of a queued job in the priority queue,
     /// or `None` if the job is not currently queued.
+    pub async fn quality_state(&self, job_id: i64) -> Result<QualityState> {
+        let row = sqlx::query(
+            "SELECT quality_retries, quality_offset, quality_tested FROM jobs WHERE id = ?",
+        )
+        .bind(job_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(QualityState {
+            retries: row.get("quality_retries"),
+            offset: u8::try_from(row.get::<i64, _>("quality_offset")).unwrap_or(0),
+            tested: row.get::<i64, _>("quality_tested") != 0,
+        })
+    }
+
+    /// Remembers the quality setting that test clips confirmed, so that a job
+    /// interrupted by a restart carries on with it.
+    pub async fn set_tested_quality(&self, job_id: i64, offset: u8) -> Result<()> {
+        sqlx::query("UPDATE jobs SET quality_offset = ?, quality_tested = 1 WHERE id = ?")
+            .bind(i64::from(offset))
+            .bind(job_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Queues a job again at a better quality setting, behind all other jobs of
+    /// its priority. Returns false when it is no longer being worked on, for
+    /// example because it was cancelled meanwhile.
+    pub async fn requeue_for_quality(&self, job_id: i64, offset: u8) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE jobs
+             SET status = 'queued', progress = 0.0, attempt_count = 0,
+                 quality_retries = quality_retries + 1, quality_offset = ?, quality_tested = 0,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ? AND status IN ('analyzing', 'encoding', 'resuming')",
+        )
+        .bind(i64::from(offset))
+        .bind(job_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn get_queue_position(&self, job_id: i64) -> Result<Option<u32>> {
         let row = sqlx::query(
-            "SELECT priority, created_at FROM jobs WHERE id = ? AND status = 'queued' AND archived = 0",
+            "SELECT priority, quality_retries, created_at FROM jobs WHERE id = ? AND status = 'queued' AND archived = 0",
         )
         .bind(job_id)
         .fetch_optional(&self.pool)
@@ -1153,6 +1205,7 @@ impl Db {
         };
 
         let priority: i64 = row.get("priority");
+        let quality_retries: i64 = row.get("quality_retries");
         let created_at: String = row.get("created_at");
 
         let pos: i64 = sqlx::query_scalar(
@@ -1161,11 +1214,15 @@ impl Db {
                AND archived = 0
                AND (
                    priority > ?
-                   OR (priority = ? AND created_at < ?)
+                   OR (priority = ? AND quality_retries < ?)
+                   OR (priority = ? AND quality_retries = ? AND created_at < ?)
                )",
         )
         .bind(priority)
         .bind(priority)
+        .bind(quality_retries)
+        .bind(priority)
+        .bind(quality_retries)
         .bind(&created_at)
         .fetch_one(&self.pool)
         .await?;
