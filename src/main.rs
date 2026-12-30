@@ -941,6 +941,10 @@ async fn run() -> Result<()> {
     tokio::spawn(async move {
         cpu_lane.run_cpu_lane_loop().await;
     });
+    let prechecks = agent.clone();
+    tokio::spawn(async move {
+        prechecks.run_precheck_loop().await;
+    });
 
     if is_server_mode {
         info!("Starting web server...");

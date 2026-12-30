@@ -353,6 +353,34 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Takes the next queued file whose test clips have not run yet, in the order
+    /// the files are encoded. Files that failed before are left to their turn.
+    pub async fn claim_next_precheck(&self) -> Result<Option<Job>> {
+        let job = sqlx::query_as::<_, Job>(
+            "UPDATE jobs
+             SET status = 'analyzing', updated_at = CURRENT_TIMESTAMP
+             WHERE id = (
+                 SELECT j.id FROM jobs j
+                 WHERE j.status = 'queued' AND j.archived = 0
+                   AND j.quality_tested = 0 AND COALESCE(j.attempt_count, 0) = 0
+                   AND EXISTS (SELECT 1 FROM decisions d WHERE d.job_id = j.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM conversion_jobs c WHERE c.linked_job_id = j.id
+                   )
+                 ORDER BY j.priority DESC, j.quality_retries ASC, j.created_at ASC LIMIT 1
+             )
+             RETURNING id, input_path, output_path, status, NULL as decision_reason,
+                       COALESCE(priority, 0) as priority, COALESCE(CAST(progress AS REAL), 0.0) as progress,
+                       COALESCE(attempt_count, 0) as attempt_count,
+                       NULL as vmaf_score,
+                       created_at, updated_at,
+                       input_metadata_json, source_device",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(job)
+    }
+
     /// Ends an analysis-only pass for a job, unless something else (a cancel)
     /// changed its state meanwhile. Returns whether the state was applied.
     pub async fn finish_analysis(&self, id: i64, status: JobState) -> Result<bool> {

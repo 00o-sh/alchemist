@@ -649,8 +649,37 @@ const QUALITY_TEST_ROUNDS: usize = 4;
 enum QualityTest {
     /// Encode with this offset.
     Offset(u8),
-    /// Even the best setting tried scores too low. Holds the decision reason.
-    TooLow(String),
+    /// Not worth encoding: even the best setting tried scores too low, or the
+    /// one that does not makes the file too large. Holds the decision reason.
+    Skip(String),
+}
+
+/// The size that test clips (seconds, bytes) point to, when it clearly misses
+/// `size_reduction_threshold`: every clip is over the limit by itself, and
+/// together they are by a wide margin. A few seconds say less about a film than
+/// its first segments do, so anything closer is left to the encode.
+fn oversize_on_clips(
+    clips: &[(f64, u64)],
+    total_secs: f64,
+    source_bytes: u64,
+    size_reduction_threshold: f64,
+) -> Option<u64> {
+    const MARGIN: f64 = 1.4;
+    let allowed = source_bytes as f64 * (1.0 - size_reduction_threshold);
+    let whole = |secs: f64, bytes: u64| bytes as f64 / secs * total_secs;
+    if clips.is_empty() || total_secs <= 0.0 || source_bytes == 0 {
+        return None;
+    }
+    if !clips
+        .iter()
+        .all(|&(secs, bytes)| secs > 0.0 && whole(secs, bytes) > allowed)
+    {
+        return None;
+    }
+    let secs = clips.iter().map(|clip| clip.0).sum::<f64>();
+    let bytes = clips.iter().map(|clip| clip.1).sum::<u64>();
+    let projected = whole(secs, bytes);
+    (projected > allowed * MARGIN).then_some(projected as u64)
 }
 
 /// The setting `offset` better than planned, or `None` where that is unknown:
@@ -2456,6 +2485,65 @@ impl Pipeline {
         Ok(())
     }
 
+    /// Runs the test clips of a queued file long before its turn and keeps the
+    /// result, so that its encode starts at once. The job goes back to its place
+    /// in the queue, unless it turns out not to be worth encoding.
+    /// `job` was claimed with `claim_next_precheck`.
+    pub async fn precheck_job(&self, job: Job) -> Result<()> {
+        self.announce_job_state(job.id, crate::db::JobState::Analyzing);
+        let next = match self.precheck(&job).await {
+            Ok(None) => crate::db::JobState::Queued,
+            Ok(Some(reason)) => {
+                self.record_job_decision(job.id, "skip", &reason).await;
+                crate::db::JobState::Skipped
+            }
+            // Cancelled: already in its final state. Shutdown: queued again.
+            Err(crate::error::AlchemistError::Cancelled) => crate::db::JobState::Queued,
+            Err(err) => {
+                // The encode runs into the same problem and reports it.
+                tracing::warn!(job_id = job.id, "Test clips ahead of time failed: {err}");
+                let state = self.db.quality_state(job.id).await?;
+                self.db.set_tested_quality(job.id, state.offset).await?;
+                crate::db::JobState::Queued
+            }
+        };
+        self.finish_analysis(job.id, next).await
+    }
+
+    /// `Some`: why the file is not worth encoding.
+    async fn precheck(&self, job: &Job) -> Result<Option<String>> {
+        let state = self.db.quality_state(job.id).await?;
+        let analysis = FfmpegAnalyzer
+            .analyze_with_cache(&self.db, Path::new(&job.input_path))
+            .await?;
+        let config = self.config.read().await.clone();
+        let hw_info = self.hardware_state.snapshot().await;
+        let profile = self.db.get_profile_for_path(&job.input_path).await?;
+        let plan = BasicPlanner::new(Arc::new(config.clone()), hw_info)
+            .plan(&analysis, Path::new(&job.output_path), profile.as_ref())
+            .await?;
+        if let TranscodeDecision::Skip { reason } = &plan.decision {
+            return Ok(Some(reason.clone()));
+        }
+        let mut offset = state.offset;
+        if !plan.is_remux && picture_is_comparable(&plan) && better_quality(&plan, 0).is_some() {
+            match self
+                .test_quality(job, &plan, &analysis.metadata, &config, state)
+                .await?
+            {
+                Ok(QualityTest::Offset(found)) => offset = found,
+                Ok(QualityTest::Skip(reason)) => return Ok(Some(reason)),
+                Err(problem) => {
+                    let message = format!("Quality test not possible: {problem}.");
+                    tracing::warn!(job_id = job.id, "{message}");
+                    self.record_job_log(job.id, "warn", &message).await;
+                }
+            }
+        }
+        self.db.set_tested_quality(job.id, offset).await?;
+        Ok(None)
+    }
+
     /// Runs a job from start to end without waiting for other jobs.
     pub async fn process_job(&self, job: Job) -> std::result::Result<(), JobFailure> {
         self.process_job_in(job, &mut JobSlot::unlimited()).await
@@ -2790,7 +2878,7 @@ impl Pipeline {
                             tracing::warn!(job_id = job.id, "Failed to save the quality: {err}");
                         }
                     }
-                    Ok(Ok(QualityTest::TooLow(reason))) => {
+                    Ok(Ok(QualityTest::Skip(reason))) => {
                         cleanup_temp_subtitle_output(job.id, &plan).await;
                         self.record_job_decision(job.id, "skip", &reason).await;
                         if let Err(err) = self
@@ -3404,6 +3492,7 @@ impl Pipeline {
                 ..plan.clone()
             };
             let mut scores = Vec::with_capacity(starts.len());
+            let mut clips = Vec::with_capacity(starts.len());
             for start in &starts {
                 if self.should_stop_job(job.id).await? {
                     return Err(crate::error::AlchemistError::Cancelled);
@@ -3429,6 +3518,11 @@ impl Pipeline {
                     Err(err @ crate::error::AlchemistError::Cancelled) => return Err(err),
                     Err(err) => return Ok(Err(format!("a test clip did not encode: {err}"))),
                 }
+                clips.push((
+                    crate::media::picture_check::TEST_CLIP_SECS
+                        .min((metadata.duration_secs - start).max(0.0)),
+                    tokio::fs::metadata(sample).await?.len(),
+                ));
                 match check.score_test_clip(*start).await {
                     Ok(score) => scores.push(score),
                     Err(problem) => return Ok(Err(problem)),
@@ -3444,6 +3538,25 @@ impl Pipeline {
             tracing::info!(job_id = job.id, "{message}");
             self.record_job_log(job.id, "info", &message).await;
             if average >= min_average && lowest >= min_clip {
+                let threshold = config.transcode.size_reduction_threshold;
+                if let Some(projected) = oversize_on_clips(
+                    &clips,
+                    metadata.duration_secs,
+                    metadata.size_bytes,
+                    threshold,
+                ) {
+                    let predicted = 1.0 - projected as f64 / metadata.size_bytes as f64;
+                    let message = format!(
+                        "Not encoded: at this quality the result would be about {} MB against {} MB for the original.",
+                        projected / 1_048_576,
+                        metadata.size_bytes / 1_048_576
+                    );
+                    tracing::info!(job_id = job.id, "{message}");
+                    self.record_job_log(job.id, "info", &message).await;
+                    return Ok(Ok(QualityTest::Skip(format!(
+                        "size_reduction_insufficient|predicted={predicted:.3},threshold={threshold:.3},output_size={projected},tested_on_clips=true"
+                    ))));
+                }
                 return Ok(Ok(QualityTest::Offset(offset)));
             }
             result = Some(if average < min_average {
@@ -3457,7 +3570,7 @@ impl Pipeline {
             offset = offset.saturating_add(QUALITY_STEP * step);
         }
         Ok(match result {
-            Some((metric, score, threshold)) => Ok(QualityTest::TooLow(format!(
+            Some((metric, score, threshold)) => Ok(QualityTest::Skip(format!(
                 "quality_below_threshold|metric={metric},score={score:.1},threshold={threshold:.1},tested_on_clips=true"
             ))),
             None => Err("no quality setting was tried".to_string()),
@@ -6166,6 +6279,8 @@ mod tests {
         let analysis = FfmpegAnalyzer.analyze(Path::new(&job.input_path)).await?;
         let state = db.quality_state(job.id).await?;
         let mut config = pipeline.config.read().await.clone();
+        // Only the picture counts here, not the size.
+        config.transcode.size_reduction_threshold = -100.0;
         let mut test = async |crf: u8, minimum: f64| -> anyhow::Result<QualityTest> {
             config.quality.min_vmaf_score = minimum;
             pipeline
@@ -6182,7 +6297,7 @@ mod tests {
 
         assert!(matches!(test(16, 90.0).await?, QualityTest::Offset(0)));
         assert!(matches!(test(44, 90.0).await?, QualityTest::Offset(1..)));
-        assert!(matches!(test(51, 99.99).await?, QualityTest::TooLow(_)));
+        assert!(matches!(test(51, 99.99).await?, QualityTest::Skip(_)));
         let left: Vec<_> = std::fs::read_dir(&root)?
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
             .filter(|name| name.contains("resume") || name.contains("quality"))
@@ -6190,6 +6305,86 @@ mod tests {
         assert!(left.is_empty(), "left behind: {left:?}");
         drop(pipeline);
         let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn test_clips_only_rule_out_what_is_clearly_too_large() {
+        // A 1000 MB film of 1000 s may become 700 MB at most: 0.7 MB/s.
+        let source = 1_000_000_000;
+        let clips = |rates: [f64; 3]| rates.map(|rate| (5.0, (rate * 5e6) as u64));
+        let too_large = |rates| oversize_on_clips(&clips(rates), 1000.0, source, 0.3);
+        assert_eq!(too_large([1.1, 1.1, 1.1]), Some(1_100_000_000));
+        assert_eq!(
+            too_large([0.8, 0.8, 0.8]),
+            None,
+            "close: left to the encode"
+        );
+        assert_eq!(
+            too_large([0.5, 3.0, 3.0]),
+            None,
+            "one part does get smaller"
+        );
+        assert_eq!(oversize_on_clips(&[], 1000.0, source, 0.3), None);
+        assert_eq!(oversize_on_clips(&[(0.0, 9)], 1000.0, source, 0.3), None);
+    }
+
+    /// Runs the test clips of a queued film ahead of its turn.
+    async fn precheck_film(
+        root: &Path,
+        source_crf: u8,
+    ) -> anyhow::Result<(crate::db::JobState, bool, Option<String>)> {
+        let (db, pipeline, job) = quality_retry_fixture(root, source_crf).await?;
+        {
+            let mut config = pipeline.config.write().await;
+            config.transcode.output_codec = crate::config::OutputCodec::Av1;
+            config.transcode.min_bpp_threshold = 0.0;
+            config.transcode.min_file_size_mb = 0;
+            config.hardware.allow_cpu_encoding = true;
+            config.hardware.allow_cpu_fallback = true;
+        }
+        db.update_job_status(job.id, crate::db::JobState::Queued)
+            .await?;
+        assert!(
+            db.claim_next_precheck().await?.is_none(),
+            "not before the first look has decided on it"
+        );
+        db.add_decision(job.id, "transcode", "transcode_h264_source")
+            .await?;
+        let claimed = db
+            .claim_next_precheck()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("nothing to check"))?;
+        assert!(
+            db.claim_next_job().await?.is_none(),
+            "taken: not to be encoded meanwhile"
+        );
+        pipeline.precheck_job(claimed).await?;
+        assert!(db.claim_next_precheck().await?.is_none(), "checked twice");
+        let tested = db.quality_state(job.id).await?.tested;
+        let job = db
+            .get_job_by_id(job.id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("job is gone"))?;
+        let _ = std::fs::remove_dir_all(root);
+        Ok((job.status, tested, job.decision_reason))
+    }
+
+    #[tokio::test]
+    async fn test_clips_run_ahead_of_a_films_turn() -> anyhow::Result<()> {
+        if !ffmpeg_ready() || !crate::media::picture_check::can_score().await {
+            eprintln!("skipped: no FFmpeg with libvmaf");
+            return Ok(());
+        }
+        let root = || std::env::temp_dir().join(format!("alchemist_pre_{}", rand::random::<u64>()));
+        let (status, tested, _) = precheck_film(&root(), 1).await?;
+        assert_eq!((status, tested), (crate::db::JobState::Queued, true));
+
+        // Hardly any data left: whatever looks the same is larger.
+        let (status, _, reason) = precheck_film(&root(), 45).await?;
+        assert_eq!(status, crate::db::JobState::Skipped);
+        let reason = reason.unwrap_or_default();
+        assert!(reason.contains("tested_on_clips=true"), "{reason}");
         Ok(())
     }
 
