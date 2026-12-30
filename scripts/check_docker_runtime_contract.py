@@ -62,6 +62,12 @@ def check_ffmpeg_pins_match(failures: list[str]) -> None:
         f"Dockerfile and Dockerfile.runtime must pin the same jellyfin-ffmpeg: {main} vs {runtime}",
         failures,
     )
+    fork = ffmpeg_pins(read("Dockerfile.fork"))
+    require(
+        main == fork,
+        f"Dockerfile and Dockerfile.fork must pin the same jellyfin-ffmpeg: {main} vs {fork}",
+        failures,
+    )
 
 
 def check_entrypoint(failures: list[str]) -> None:

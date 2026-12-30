@@ -1,0 +1,242 @@
+# Fork: build ghcr.io/00o-sh/alchemist from Dockerfile.fork, following
+# home-operations/containers: semver tags from VERSION plus `rolling`
+# (consumers pin the digest), amd64 and arm64, rootless as nobody, build
+# provenance and an SBOM attested, a grype scan, and a smoke test on a
+# read-only root. The image is scanned before it is pushed, so a critical
+# finding stops the push. Pull requests build, smoke-test and scan the amd64
+# image without logging in or pushing; both run only when the image's inputs
+# change.
+#
+# Each architecture builds on its own native runner, is smoke-tested and
+# scanned there, and is pushed by digest; the merge job then joins the digests
+# into one multi-arch tag set and attests it.
+name: Fork image
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'web/**'
+      - 'docs/**'
+      - 'migrations/**'
+      - 'tests/fixtures/**'
+      - 'build.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'VERSION'
+      - 'Dockerfile.fork'
+      - '.dockerignore'
+      - '.github/workflows/fork-image.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'web/**'
+      - 'docs/**'
+      - 'migrations/**'
+      - 'tests/fixtures/**'
+      - 'build.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'VERSION'
+      - 'Dockerfile.fork'
+      - '.dockerignore'
+      - '.github/workflows/fork-image.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/00o-sh/alchemist
+
+jobs:
+  build:
+    if: github.repository == '00o-sh/alchemist'
+    name: Build ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        # PRs build amd64 only; main builds both.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"arch":"amd64","runner":"ubuntu-24.04"}]' || '[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build for the smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.fork
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: alchemist:test
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+
+      - name: Smoke test (read-only root, rootless)
+        run: |
+          set -euo pipefail
+          docker run -d --name alchemist --read-only --tmpfs /tmp:rw \
+            --tmpfs /config:rw,uid=65534,gid=65534 -p 3000:3000 alchemist:test
+          test "$(docker exec alchemist id -u)" = 65534
+          for i in $(seq 1 60); do
+            curl -fsS localhost:3000/api/health && break
+            if [ "$i" = 60 ]; then
+              echo "--- container logs"; docker logs alchemist 2>&1 | tail -80
+              exit 1
+            fi
+            sleep 2
+          done
+
+      - name: Encoders and picture check are in the image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker exec alchemist ffmpeg -hide_banner -encoders > encoders.txt
+          grep av1_vaapi encoders.txt
+          grep av1_nvenc encoders.txt
+          grep libsvtav1 encoders.txt
+          if [ "$ARCH" = amd64 ]; then grep av1_qsv encoders.txt; fi
+          docker exec alchemist sh -c 'command -v vainfo'
+          # A short AV1 encode, then a score against its source.
+          docker exec alchemist sh -euc '
+            cd /tmp
+            ffmpeg -v error -f lavfi -i testsrc2=s=640x360:d=2 -c:v ffv1 a.mkv
+            ffmpeg -v error -i a.mkv -c:v libsvtav1 -crf 30 b.mkv
+            ffmpeg-vmaf -hide_banner -i b.mkv -i a.mkv -lavfi libvmaf -f null - 2>&1 | grep "VMAF score"
+          '
+
+      - name: Scan for vulnerabilities (before push)
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: alchemist:test
+          fail-build: true
+          severity-cutoff: critical
+          only-fixed: true
+          output-format: table
+
+      - id: push
+        name: Push by digest
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.fork
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.arch }}
+
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    if: github.repository == '00o-sh/alchemist' && github.event_name != 'pull_request'
+    name: Publish multi-arch tags
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: version
+        name: Read VERSION
+        run: |
+          v=$(tr -d "[:space:]" < VERSION)
+          test -n "$v"
+          echo "raw=$v" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.version.outputs.raw }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.version.outputs.raw }}
+            type=semver,pattern={{major}},value=${{ steps.version.outputs.raw }}
+            type=raw,value=rolling
+
+      - id: index
+        name: Create the multi-arch tags
+        working-directory: /tmp/digests
+        run: |
+          test "$(ls | wc -l)" = 2
+          # shellcheck disable=SC2046
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "${IMAGE}@sha256:%s " *)
+          digest=$(docker buildx imagetools inspect "${IMAGE}:rolling" --format '{{json .Manifest}}' | jq -r .digest)
+          test -n "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.index.outputs.digest }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: true
