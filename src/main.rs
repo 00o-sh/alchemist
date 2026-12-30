@@ -1175,6 +1175,12 @@ async fn run() -> Result<()> {
             Commands::Run { directories, .. } => {
                 agent.scan_and_enqueue(directories).await?;
                 wait_for_cli_jobs(db.as_ref()).await?;
+                // A job counts as completed as soon as its output is in place.
+                // Leaving then would cut off what follows: checking the sound,
+                // deleting the source, removing the segments.
+                while agent.jobs_in_flight() > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
                 info!("All jobs processed.");
             }
             Commands::Plan { directories, json } => {

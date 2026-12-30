@@ -934,6 +934,15 @@ pub struct QualityConfig {
     #[serde(default = "default_min_clip_vmaf_score")]
     pub min_clip_vmaf_score: f64,
     pub revert_on_low_quality: bool,
+    /// How often a file is queued again at a better quality setting after its
+    /// picture scored too low. Above 0, the setting is also tried on a few
+    /// short clips before a whole file is encoded. 0 turns both off.
+    #[serde(default = "default_max_quality_retries")]
+    pub max_quality_retries: u32,
+}
+
+fn default_max_quality_retries() -> u32 {
+    2
 }
 
 fn default_min_clip_vmaf_score() -> f64 {
@@ -947,6 +956,7 @@ impl Default for QualityConfig {
             min_vmaf_score: 90.0,
             min_clip_vmaf_score: default_min_clip_vmaf_score(),
             revert_on_low_quality: true,
+            max_quality_retries: default_max_quality_retries(),
         }
     }
 }

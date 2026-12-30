@@ -79,8 +79,8 @@ while IFS= read -r new; do
         bad="$bad; length ${b:-?}s, original ${a:-?}s"
     codec=$(probe v:0 stream=codec_name "$new" | head -n 1 | tr -d ,)
     [ "$codec" = av1 ] || bad="$bad; picture is ${codec:-unreadable}, not av1"
-    so=$(probe v:0 stream=width,height "$old" | head -n 1 | tr , x); sn=$(probe v:0 stream=width,height "$new" | head -n 1 | tr , x)
-    [ "$so" = "$sn" ] || bad="$bad; picture size ${sn%x}, original ${so%x}"
+    so=$(probe v:0 stream=width,height "$old" | head -n 1 | cut -d, -f1,2 | tr , x); sn=$(probe v:0 stream=width,height "$new" | head -n 1 | cut -d, -f1,2 | tr , x)
+    [ "$so" = "$sn" ] || bad="$bad; picture size $sn, original $so"
     ta=$(tracks "$old"); tb=$(tracks "$new")
     [ -z "$ta" ] || [ -n "$tb" ] || bad="$bad; no sound"
 
@@ -94,7 +94,8 @@ while IFS= read -r new; do
         echo "$sound" | grep -qE 'Error while decoding|Error submitting packet|Invalid data found|ended prematurely|exceeds containing' &&
             bad="$bad; damaged sound"
         end=$(echo "$sound" | sed -n 's/^out_time_us=\([0-9]*\)$/\1/p' | tail -n 1)
-        awk -v e="${end:-0}" -v b="${b:-0}" 'BEGIN { exit !(e / 1000000 + 30 >= b) }' || bad="$bad; the sound ends early"
+        awk -v e="${end:-0}" -v b="${b:-0}" 'BEGIN { exit !(e / 1000000 + 30 >= b) }' ||
+            bad="$bad; the sound ends at $(awk -v e="${end:-0}" 'BEGIN { print int(e / 1000000) }')s of ${b}s"
     fi
 
     clip=$(awk -v r="$fps" 'BEGIN { print int(5 * r) }')

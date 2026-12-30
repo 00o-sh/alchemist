@@ -16,6 +16,8 @@ use tokio::sync::OnceCell;
 const SCORING_FFMPEG_ENV: &str = "ALCHEMIST_VMAF_FFMPEG";
 const CLIPS: usize = 5;
 const CLIP_SECS: f64 = 10.0;
+/// A test clip is a little longer than what is scored, to line it up.
+pub const TEST_CLIP_SECS: f64 = CLIP_SECS + 2.0;
 /// How many frames either way a clip may sit off the source.
 const MAX_SHIFT: usize = 3;
 /// Clips keep this far from a join, where the shift can change midway.
@@ -69,7 +71,7 @@ impl PictureCheck<'_> {
         let mut scores = Vec::with_capacity(clips.len());
         for start in clips {
             let score = self
-                .score_clip(ffmpeg, start)
+                .score_clip(ffmpeg, start, start)
                 .await
                 .map_err(|err| format!("the clip at {start:.0} s could not be scored: {err}"))?;
             scores.push(score);
@@ -77,8 +79,28 @@ impl PictureCheck<'_> {
         Ok(PictureScore { clips: scores })
     }
 
-    async fn score_clip(&self, ffmpeg: &str, start: f64) -> Result<f64, String> {
-        let shift = self.find_shift(ffmpeg, start).await?;
+    /// Where `run` takes its clips. Test clips from the same places predict it.
+    pub fn starts(&self) -> Vec<f64> {
+        clip_starts(self.duration_secs, self.segment_secs)
+    }
+
+    /// Scores `encoded` when it is a test clip: only the part of the source
+    /// from `start` on, `TEST_CLIP_SECS` long.
+    pub async fn score_test_clip(&self, start: f64) -> Result<f64, String> {
+        let ffmpeg = scoring_ffmpeg()
+            .await
+            .ok_or("no FFmpeg with the libvmaf filter was found")?;
+        self.score_clip(ffmpeg, start, 0.0).await
+    }
+
+    async fn score_clip(
+        &self,
+        ffmpeg: &str,
+        start: f64,
+        encoded_start: f64,
+    ) -> Result<f64, String> {
+        let starts = [encoded_start, start];
+        let shift = self.find_shift(ffmpeg, starts).await?;
         let frames = self.clip_frames();
         let threads = std::thread::available_parallelism().map_or(4, usize::from);
         let graph = format!(
@@ -89,13 +111,13 @@ impl PictureCheck<'_> {
             pick_frames(shift, frames),
         );
         let log = self
-            .compare(ffmpeg, start, &graph, &["-f", "null", "-"])
+            .compare(ffmpeg, starts, &graph, &["-f", "null", "-"])
             .await?;
         parse_vmaf(&log).ok_or_else(|| "FFmpeg reported no VMAF score".to_string())
     }
 
     /// The first source frame that lines up with the encode's `MAX_SHIFT`th.
-    async fn find_shift(&self, ffmpeg: &str, start: f64) -> Result<usize, String> {
+    async fn find_shift(&self, ffmpeg: &str, starts: [f64; 2]) -> Result<usize, String> {
         let frames = self.clip_frames();
         let candidates = 2 * MAX_SHIFT + 1;
         let labels = |name: char| {
@@ -121,23 +143,24 @@ impl PictureCheck<'_> {
             outputs.extend(["-f", "null", "-"].map(str::to_string));
         }
         let outputs: Vec<&str> = outputs.iter().map(String::as_str).collect();
-        let log = self.compare(ffmpeg, start, &graph, &outputs).await?;
+        let log = self.compare(ffmpeg, starts, &graph, &outputs).await?;
         best_shift(&log, candidates).ok_or_else(|| "the clip could not be lined up".to_string())
     }
 
     async fn compare(
         &self,
         ffmpeg: &str,
-        start: f64,
+        // In the encode and in the source.
+        starts: [f64; 2],
         graph: &str,
         outputs: &[&str],
     ) -> Result<String, String> {
-        let start = format!("{start:.3}");
         // A second more than needed covers the shifted frames.
         let length = format!("{:.3}", CLIP_SECS + 1.0);
         let mut command = Command::new(ffmpeg);
         command.args(["-hide_banner", "-nostdin", "-nostats"]);
-        for input in [self.encoded, self.source] {
+        for (input, start) in [self.encoded, self.source].into_iter().zip(starts) {
+            let start = format!("{start:.3}");
             command
                 .args(["-ss", &start, "-t", &length, "-an", "-sn", "-dn", "-i"])
                 .arg(input);
@@ -430,8 +453,10 @@ mod tests {
             ],
             &late,
         )?;
-        let same = check(&source, &source).find_shift("ffmpeg", 10.0).await;
-        let shifted = check(&source, &late).find_shift("ffmpeg", 10.0).await;
+        let same = check(&source, &source)
+            .find_shift("ffmpeg", [10.0; 2])
+            .await;
+        let shifted = check(&source, &late).find_shift("ffmpeg", [10.0; 2]).await;
         std::fs::remove_dir_all(&dir)?;
         assert_eq!(same, Ok(MAX_SHIFT));
         assert_eq!(shifted, Ok(MAX_SHIFT + 2));

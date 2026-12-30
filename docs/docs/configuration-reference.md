@@ -138,6 +138,7 @@ requires at least one day in every window.
 | `min_vmaf_score` | float | `90.0` | Minimum average score |
 | `min_clip_vmaf_score` | float | `80.0` | Minimum score of the worst clip |
 | `revert_on_low_quality` | bool | `true` | Throw the encode away if either score is too low |
+| `max_quality_retries` | int | `2` | With `enable_vmaf` on, try the quality setting on a few short clips before encoding a file, and move to a better one where they score too low. If the finished encode still scores too low, queue the file again at a better setting, this many times, behind all other jobs of its priority. `0` turns both off. Not used with VideoToolbox |
 
 With `enable_vmaf` on, the source is deleted (`delete_source`) only after a
 passing score. If the picture cannot be scored, the encode is kept and so is
@@ -209,6 +210,7 @@ enable_vmaf = false
 min_vmaf_score = 90.0
 min_clip_vmaf_score = 80.0
 revert_on_low_quality = true
+max_quality_retries = 2
 
 [notifications]
 enabled = false

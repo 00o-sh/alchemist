@@ -170,6 +170,13 @@ export function humanizeSkipReason(reason: string): ExplanationView {
                 "This file was remuxed from MP4 to MKV using stream copy - fast and lossless. No quality was lost.",
                 null,
             );
+        case "quality_retry":
+            return makeDecision(
+                "quality_retry",
+                "Queued again at better quality",
+                "The picture of the finished encode scored too low, so it was thrown away and the original kept. The file waits behind the other jobs and is then encoded at a better quality setting.",
+                null,
+            );
         case "Low quality (VMAF)":
         case "quality_below_threshold":
             return makeDecision(
