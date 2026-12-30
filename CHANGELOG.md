@@ -31,6 +31,10 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Dependencies.** Everything is on its newest release. `prometheus`,
+  `num_cpus`, `mime_guess` and `clsx`, which had no release for over a year,
+  are gone as direct dependencies. `/metrics` keeps its metric names and now
+  answers in the OpenMetrics text format.
 - With the picture check on, `delete_source` deletes the original only after a
   passing score. A check that could not run used to count as passed. That was
   always the case in the Docker image, whose FFmpeg has no libvmaf; the image

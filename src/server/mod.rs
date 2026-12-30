@@ -380,9 +380,7 @@ pub async fn run_server(args: RunServerArgs) -> Result<()> {
         );
     }
 
-    let app_metrics = Arc::new(metrics::AlchemistMetrics::new().map_err(|err| {
-        AlchemistError::Unknown(format!("Failed to register Prometheus metrics: {err}"))
-    })?);
+    let app_metrics = Arc::new(metrics::AlchemistMetrics::new());
     metrics::spawn_metrics_subscriber(
         db.clone(),
         app_metrics.clone(),
@@ -1413,6 +1411,33 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     static_handler(State(state), Uri::from_static("/index.html")).await
 }
 
+/// Content type of a file of the built web UI, by its extension.
+fn asset_content_type(path: &str) -> &'static str {
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    match extension.to_ascii_lowercase().as_str() {
+        "html" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "txt" => "text/plain",
+        "xml" => "text/xml",
+        "yaml" | "yml" => "text/x-yaml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
 async fn static_handler(State(_state): State<Arc<AppState>>, uri: Uri) -> impl IntoResponse {
     if uri.path().starts_with("/api/") {
         return api_error_response(
@@ -1429,11 +1454,11 @@ async fn static_handler(State(_state): State<Arc<AppState>>, uri: Uri) -> impl I
     };
 
     if let Some(content) = load_static_asset(&path) {
-        let mime = mime_guess::from_path(&path).first_or_octet_stream();
-        if mime.essence_str() == "text/html" {
+        let content_type = asset_content_type(&path);
+        if content_type == "text/html" {
             return html_response_with_nonce(content);
         }
-        return ([(header::CONTENT_TYPE, mime.as_ref())], content).into_response();
+        return ([(header::CONTENT_TYPE, content_type)], content).into_response();
     }
 
     // Attempt to serve index.html for directory paths (e.g. /jobs -> jobs/index.html)

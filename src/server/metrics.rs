@@ -9,75 +9,89 @@
 //! and updates these handles when jobs reach terminal states.
 
 use crate::db::{Db, JobEvent, JobState};
-use prometheus::{HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry};
+use prometheus_client::{
+    encoding::EncodeLabelSet,
+    metrics::{counter::Counter, family::Family, histogram::Histogram},
+    registry::Registry,
+};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
+const ENCODE_DURATION_BUCKETS: [f64; 10] = [
+    10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0, 7200.0, 14400.0,
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct CodecLabel {
+    codec: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct CodeLabel {
+    code: String,
+}
+
 /// All persistent metric handles. Cloning is cheap (Arc internally).
 #[derive(Clone)]
 pub struct AlchemistMetrics {
-    registry: Registry,
-    pub encodes_completed: IntCounterVec,
-    pub encode_duration_seconds: HistogramVec,
-    pub pipeline_errors: IntCounterVec,
+    encodes_completed: Family<CodecLabel, Counter>,
+    encode_duration_seconds: Family<CodecLabel, Histogram, fn() -> Histogram>,
+    pipeline_errors: Family<CodeLabel, Counter>,
+}
+
+impl Default for AlchemistMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AlchemistMetrics {
-    pub fn new() -> Result<Self, prometheus::Error> {
-        let registry = Registry::new();
-
-        let encodes_completed = IntCounterVec::new(
-            Opts::new(
-                "alchemist_encodes_completed_total",
-                "Total successful encodes since process start, labelled by output codec.",
-            ),
-            &["codec"],
-        )?;
-        let encode_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "alchemist_encode_duration_seconds",
-                "Encode wall-time in seconds, labelled by output codec.",
-            )
-            .buckets(vec![
-                10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0, 7200.0, 14400.0,
-            ]),
-            &["codec"],
-        )?;
-        let pipeline_errors = IntCounterVec::new(
-            Opts::new(
-                "alchemist_pipeline_errors_total",
-                "Total job failures since process start, labelled by failure code.",
-            ),
-            &["code"],
-        )?;
-
-        registry.register(Box::new(encodes_completed.clone()))?;
-        registry.register(Box::new(encode_duration_seconds.clone()))?;
-        registry.register(Box::new(pipeline_errors.clone()))?;
-
-        Ok(Self {
-            registry,
-            encodes_completed,
-            encode_duration_seconds,
-            pipeline_errors,
-        })
+    pub fn new() -> Self {
+        Self {
+            encodes_completed: Family::default(),
+            encode_duration_seconds: Family::new_with_constructor(|| {
+                Histogram::new(ENCODE_DURATION_BUCKETS)
+            }),
+            pipeline_errors: Family::default(),
+        }
     }
 
-    /// Read-only access to the registry for the scrape handler.
-    pub fn registry(&self) -> &Registry {
-        &self.registry
+    /// Adds these metrics to the registry of one scrape. The encoder appends
+    /// `_total` to counter names and a full stop to descriptions.
+    pub(crate) fn register(&self, registry: &mut Registry) {
+        registry.register(
+            "alchemist_encodes_completed",
+            "Total successful encodes since process start, labelled by output codec",
+            self.encodes_completed.clone(),
+        );
+        registry.register(
+            "alchemist_encode_duration_seconds",
+            "Encode wall-time in seconds, labelled by output codec",
+            self.encode_duration_seconds.clone(),
+        );
+        registry.register(
+            "alchemist_pipeline_errors",
+            "Total job failures since process start, labelled by failure code",
+            self.pipeline_errors.clone(),
+        );
     }
 
     pub fn record_completion(&self, codec: &str, duration_seconds: f64) {
-        self.encodes_completed.with_label_values(&[codec]).inc();
+        let label = CodecLabel {
+            codec: codec.to_string(),
+        };
+        self.encodes_completed.get_or_create(&label).inc();
         self.encode_duration_seconds
-            .with_label_values(&[codec])
+            .get_or_create(&label)
             .observe(duration_seconds);
     }
 
     pub fn record_failure(&self, code: &str) {
-        self.pipeline_errors.with_label_values(&[code]).inc();
+        let label = CodeLabel {
+            code: code.to_string(),
+        };
+        self.pipeline_errors.get_or_create(&label).inc();
     }
 }
 
@@ -150,41 +164,43 @@ async fn record_failure_from_db(db: &Db, metrics: &AlchemistMetrics, job_id: i64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prometheus::TextEncoder;
+
+    fn scrape(metrics: &AlchemistMetrics) -> Result<String, std::fmt::Error> {
+        let mut registry = Registry::default();
+        metrics.register(&mut registry);
+        let mut buffer = String::new();
+        prometheus_client::encoding::text::encode(&mut buffer, &registry)?;
+        Ok(buffer)
+    }
 
     #[test]
-    fn record_completion_emits_counter_and_histogram() -> Result<(), prometheus::Error> {
-        let metrics = AlchemistMetrics::new()?;
+    fn record_completion_emits_counter_and_histogram() -> Result<(), std::fmt::Error> {
+        let metrics = AlchemistMetrics::new();
         metrics.record_completion("hevc", 42.0);
         metrics.record_completion("hevc", 84.0);
         metrics.record_completion("av1", 30.0);
 
-        let mut buffer = String::new();
-        let encoder = TextEncoder::new();
-        let families = metrics.registry().gather();
-        encoder
-            .encode_utf8(&families, &mut buffer)
-            .map_err(|err| prometheus::Error::Msg(err.to_string()))?;
+        let buffer = scrape(&metrics)?;
 
         assert!(buffer.contains("alchemist_encodes_completed_total{codec=\"hevc\"} 2"));
         assert!(buffer.contains("alchemist_encodes_completed_total{codec=\"av1\"} 1"));
         assert!(buffer.contains("alchemist_encode_duration_seconds_count{codec=\"hevc\"} 2"));
         assert!(buffer.contains("alchemist_encode_duration_seconds_count{codec=\"av1\"} 1"));
+        assert!(
+            buffer
+                .contains("alchemist_encode_duration_seconds_bucket{le=\"60.0\",codec=\"hevc\"} 1")
+        );
         Ok(())
     }
 
     #[test]
-    fn record_failure_increments_counter() -> Result<(), prometheus::Error> {
-        let metrics = AlchemistMetrics::new()?;
+    fn record_failure_increments_counter() -> Result<(), std::fmt::Error> {
+        let metrics = AlchemistMetrics::new();
         metrics.record_failure("source_missing");
         metrics.record_failure("source_missing");
         metrics.record_failure("encoder_unavailable");
 
-        let mut buffer = String::new();
-        let encoder = TextEncoder::new();
-        encoder
-            .encode_utf8(&metrics.registry().gather(), &mut buffer)
-            .map_err(|err| prometheus::Error::Msg(err.to_string()))?;
+        let buffer = scrape(&metrics)?;
 
         assert!(buffer.contains("alchemist_pipeline_errors_total{code=\"source_missing\"} 2"));
         assert!(buffer.contains("alchemist_pipeline_errors_total{code=\"encoder_unavailable\"} 1"));

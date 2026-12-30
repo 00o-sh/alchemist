@@ -42,6 +42,9 @@ directly is unaffected.
 
 ### Exposed metrics
 
+The response is in the OpenMetrics text format, which Prometheus reads without
+any setting.
+
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `alchemist_jobs_total` | Gauge | `status` | Non-archived jobs grouped by status (`queued`, `active`, `completed`, `failed`, `cancelled`, `skipped`). |

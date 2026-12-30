@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import clsx from "clsx";
+import { twJoin } from "tailwind-merge";
 
 export { RangeControl, LabeledInput, LabeledSelect, ToggleSwitch, ToggleRow } from "../ui/FormControls";
 
@@ -57,7 +57,7 @@ export function SegmentedControl<T extends string>({ label, value, options, onCh
                             type="button"
                             aria-pressed={active}
                             onClick={() => onChange(option.value)}
-                            className={clsx(
+                            className={twJoin(
                                 "rounded px-3 py-1.5 text-sm transition-colors",
                                 active
                                     ? "bg-helios-surface-soft font-medium text-helios-ink"
@@ -110,7 +110,7 @@ export function Notice({ tone, icon, children, role }: NoticeProps) {
     return (
         <div
             role={role}
-            className={clsx(
+            className={twJoin(
                 "flex items-start gap-2 rounded-md border px-3 py-2.5 text-sm text-helios-ink",
                 tone === "warning" && "border-status-warning/30 bg-status-warning/10",
                 tone === "error" && "border-status-error/30 bg-status-error/10",
@@ -119,7 +119,7 @@ export function Notice({ tone, icon, children, role }: NoticeProps) {
         >
             <span
                 aria-hidden
-                className={clsx(
+                className={twJoin(
                     "mt-0.5 shrink-0",
                     tone === "warning" && "text-status-warning",
                     tone === "error" && "text-status-error",

@@ -8,8 +8,17 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use prometheus::{Encoder, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder};
+use prometheus_client::{
+    encoding::{EncodeLabelSet, text},
+    metrics::{family::Family, gauge::Gauge},
+    registry::Registry,
+};
 use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct StatusLabel {
+    status: String,
+}
 
 pub(crate) struct StatsData {
     pub(crate) total: i64,
@@ -229,54 +238,15 @@ pub(crate) async fn metrics_handler(State(state): State<Arc<AppState>>) -> Respo
         Err(err) => return config_read_error_response("load aggregated metrics", &err),
     };
 
-    let registry = Registry::new();
-    let jobs_by_status = match IntGaugeVec::new(
-        Opts::new(
-            "alchemist_jobs_total",
-            "Current non-archived jobs grouped by status",
-        ),
-        &["status"],
-    ) {
-        Ok(metric) => metric,
-        Err(err) => {
-            return api_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "METRICS_CREATE_JOBS_FAILED",
-                format!("Failed to create jobs metric: {err}"),
-            );
-        }
-    };
-    let completed_jobs = match IntGauge::new(
-        "alchemist_completed_jobs_total",
-        "Total completed non-archived jobs",
-    ) {
-        Ok(metric) => metric,
-        Err(err) => {
-            return api_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "METRICS_CREATE_COMPLETED_FAILED",
-                format!("Failed to create completed-jobs metric: {err}"),
-            );
-        }
-    };
-    let bytes_saved = match IntGauge::new(
-        "alchemist_bytes_saved_total",
-        "Total bytes saved across completed encodes",
-    ) {
-        Ok(metric) => metric,
-        Err(err) => {
-            return api_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "METRICS_CREATE_SAVINGS_FAILED",
-                format!("Failed to create bytes-saved metric: {err}"),
-            );
-        }
-    };
-
+    let jobs_by_status = Family::<StatusLabel, Gauge>::default();
     for (status, count) in status_counts {
-        jobs_by_status.with_label_values(&[&status]).set(count);
+        jobs_by_status
+            .get_or_create(&StatusLabel { status })
+            .set(count);
     }
+    let completed_jobs = Gauge::<i64>::default();
     completed_jobs.set(aggregated.completed_jobs.max(0) as i64);
+    let bytes_saved = Gauge::<i64>::default();
     bytes_saved.set(
         aggregated
             .total_input_size
@@ -284,37 +254,29 @@ pub(crate) async fn metrics_handler(State(state): State<Arc<AppState>>) -> Respo
             .max(0) as i64,
     );
 
-    if let Err(err) = registry.register(Box::new(jobs_by_status.clone())) {
-        return api_error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "METRICS_REGISTER_JOBS_FAILED",
-            format!("Failed to register jobs metric: {err}"),
-        );
-    }
-    if let Err(err) = registry.register(Box::new(completed_jobs.clone())) {
-        return api_error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "METRICS_REGISTER_COMPLETED_FAILED",
-            format!("Failed to register completed-jobs metric: {err}"),
-        );
-    }
-    if let Err(err) = registry.register(Box::new(bytes_saved.clone())) {
-        return api_error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "METRICS_REGISTER_SAVINGS_FAILED",
-            format!("Failed to register bytes-saved metric: {err}"),
-        );
-    }
+    let mut registry = Registry::default();
+    registry.register(
+        "alchemist_jobs_total",
+        "Current non-archived jobs grouped by status",
+        jobs_by_status,
+    );
+    registry.register(
+        "alchemist_completed_jobs_total",
+        "Total completed non-archived jobs",
+        completed_jobs,
+    );
+    registry.register(
+        "alchemist_bytes_saved_total",
+        "Total bytes saved across completed encodes",
+        bytes_saved,
+    );
+    // The persistent process-wide counters and histograms (encode completions,
+    // failures, durations). They live on AppState so they survive across
+    // requests.
+    state.metrics.register(&mut registry);
 
-    let encoder = TextEncoder::new();
-    let mut metric_families = registry.gather();
-    // Append the persistent process-wide counters and histograms (encode
-    // completions, failures, durations). They live on AppState so they survive
-    // across requests.
-    metric_families.extend(state.metrics.registry().gather());
-
-    let mut buffer = Vec::new();
-    if let Err(err) = encoder.encode(&metric_families, &mut buffer) {
+    let mut buffer = String::new();
+    if let Err(err) = text::encode(&mut buffer, &registry) {
         return api_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "METRICS_ENCODE_FAILED",
@@ -325,8 +287,7 @@ pub(crate) async fn metrics_handler(State(state): State<Arc<AppState>>) -> Respo
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(encoder.format_type())
-            .unwrap_or_else(|_| HeaderValue::from_static("text/plain; version=0.0.4")),
+        HeaderValue::from_static("application/openmetrics-text; version=1.0.0; charset=utf-8"),
     );
 
     (headers, buffer).into_response()

@@ -452,7 +452,10 @@ async fn run() -> Result<()> {
             std::env::consts::OS,
             std::env::consts::ARCH
         );
-        info!("  CPUs: {}", num_cpus::get());
+        info!(
+            "  CPUs: {}",
+            std::thread::available_parallelism().map_or(1, usize::from)
+        );
         info!("");
     }
 

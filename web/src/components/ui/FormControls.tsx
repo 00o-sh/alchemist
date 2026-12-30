@@ -1,5 +1,5 @@
 import { useId, type KeyboardEvent, type ReactNode } from "react";
-import clsx from "clsx";
+import { twJoin } from "tailwind-merge";
 
 interface RangeControlProps {
     label: string;
@@ -54,7 +54,7 @@ export function RangeControl({ label, min, max, step, value, onChange, valueLabe
     const inputId = useId();
     const helperId = useId();
     return (
-        <div className={clsx("space-y-2", disabled && "opacity-60")}>
+        <div className={twJoin("space-y-2", disabled && "opacity-60")}>
             <div className="flex items-center justify-between gap-3">
                 <label htmlFor={inputId} className="text-sm text-helios-slate">{label}</label>
                 <span className="font-mono text-[13px] text-helios-ink">
@@ -83,7 +83,7 @@ export function LabeledInput({ label, value, onChange, placeholder, type = "text
     const helperId = useId();
     const errorId = useId();
     return (
-        <div className={clsx("space-y-2", disabled && "opacity-60")}>
+        <div className={twJoin("space-y-2", disabled && "opacity-60")}>
             <label htmlFor={inputId} className="text-sm text-helios-slate">{label}</label>
             <input
                 id={inputId}
@@ -94,8 +94,8 @@ export function LabeledInput({ label, value, onChange, placeholder, type = "text
                 placeholder={placeholder}
                 disabled={disabled}
                 aria-invalid={error ? true : undefined}
-                aria-describedby={clsx(error && errorId, helperText && helperId) || undefined}
-                className={clsx(
+                aria-describedby={twJoin(error && errorId, helperText && helperId) || undefined}
+                className={twJoin(
                     "w-full rounded-md border bg-helios-main px-3 py-2.5 text-sm text-helios-ink outline-none focus:ring-1 disabled:cursor-not-allowed",
                     error
                         ? "border-status-error/60 focus:border-status-error focus:ring-status-error"
@@ -112,7 +112,7 @@ export function LabeledSelect({ label, value, onChange, options, disabled = fals
     const inputId = useId();
     const helperId = useId();
     return (
-        <div className={clsx("space-y-2", disabled && "opacity-60")}>
+        <div className={twJoin("space-y-2", disabled && "opacity-60")}>
             <label htmlFor={inputId} className="text-sm text-helios-slate">{label}</label>
             <select
                 id={inputId}
@@ -136,7 +136,7 @@ export function LabeledSelect({ label, value, onChange, options, disabled = fals
 /** Bare pill switch. Use inside a card/row you build yourself; use `ToggleRow` for the common title+description+switch card. */
 export function ToggleSwitch({ checked, onChange, disabled = false, label }: ToggleSwitchProps) {
     return (
-        <label className={clsx("relative inline-flex items-center", disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer")}>
+        <label className={twJoin("relative inline-flex items-center", disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer")}>
             <input
                 type="checkbox"
                 checked={checked}
@@ -154,7 +154,7 @@ export function ToggleSwitch({ checked, onChange, disabled = false, label }: Tog
  *  appear underneath. Stack several inside a `divide-y` list. */
 export function ToggleRow({ title, body, checked, onChange, children, disabled = false }: ToggleRowProps) {
     return (
-        <div className={clsx("py-3", disabled && "opacity-70")}>
+        <div className={twJoin("py-3", disabled && "opacity-70")}>
             <div className="flex items-start justify-between gap-4">
                 <div className="flex-1">
                     <p className="text-sm font-medium text-helios-ink">{title}</p>
