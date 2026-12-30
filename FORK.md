@@ -20,6 +20,9 @@ merge only on green checks.
   let it use the GPU with
   `--device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)"`. There is
   no PUID/PGID. Temporary conversion uploads and logs are in `/config` too.
+- **`whytho/` is removed.** It is a separate experimental project that the app
+  does not use, and `.gitignore` says it is kept outside this repository. When
+  an update from the original brings changes to it, leave them out.
 - **Names:** package, plugin and application identifiers stay the original's.
   What changed since the fork is under "Unreleased" in
   [CHANGELOG.md](CHANGELOG.md).
