@@ -13,4 +13,4 @@ whytho-codec-h264 = { path = "../whytho-codec-h264" }
 whytho-mux = { path = "../whytho-mux" }
 whytho-types = { path = "../whytho-types" }
 matroska-demuxer = { workspace = true }
-tempfile = "3"
+tempfile = "=3.27.0"

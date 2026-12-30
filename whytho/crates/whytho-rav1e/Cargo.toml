@@ -144,21 +144,21 @@ features = ["parallel"]
 signal-hook = { version = "0.4", optional = true }
 
 [dev-dependencies]
-pretty_assertions = "1.4.1"
-interpolate_name = "0.2.4"
-nom = "8.0.0"
-quickcheck = "1.0"
-rand = "0.9"
-rand_chacha = "0.9"
-semver = "1.0"
+pretty_assertions = "=1.4.1"
+interpolate_name = "=0.2.4"
+nom = "=8.0.0"
+quickcheck = "=1.1.0"
+rand = "=0.9.5"
+rand_chacha = "=0.9.0"
+semver = "=1.0.28"
 
 # Exclude dependencies and features that don't work on wasm32:
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
-criterion = { version = "0.7", default-features = false }
+criterion = { version = "=0.7.0", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-assert_cmd = "2.1"
-criterion = "0.7"
+assert_cmd = "=2.2.2"
+criterion = "=0.7.0"
 
 [target.'cfg(fuzzing)'.dependencies]
 arbitrary = "1.4"

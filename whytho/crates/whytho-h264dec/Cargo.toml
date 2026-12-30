@@ -17,4 +17,4 @@ name = "rust_h264"
 dev-internals = []
 
 [dev-dependencies]
-minifb = "0.28"
+minifb = "=0.28.0"

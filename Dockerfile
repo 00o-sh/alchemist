@@ -1,5 +1,5 @@
 # Stage 1: Build Frontend with Bun
-FROM oven/bun:1 AS frontend-builder
+FROM oven/bun:1@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS frontend-builder
 WORKDIR /app/web
 COPY web/package.json web/bun.lock* ./
 RUN bun install --frozen-lockfile
@@ -9,7 +9,7 @@ COPY docs/ /app/docs/
 RUN bun run build
 
 # Stage 2: Rust Chef Planner
-FROM rust:1-slim-bookworm AS chef
+FROM rust:1-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de AS chef
 WORKDIR /app
 RUN cargo install cargo-chef
 
@@ -30,7 +30,7 @@ COPY --from=frontend-builder /app/web/dist ./web/dist
 RUN cargo build --release
 
 # Stage 4: Runtime
-FROM debian:trixie-slim AS runtime
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/bybrooklyn/alchemist" \
       org.opencontainers.image.description="Alchemist — self-hosted media transcoding pipeline" \
