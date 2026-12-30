@@ -4,6 +4,7 @@ pub mod auth;
 pub mod conversion;
 pub mod jobs;
 pub mod mcp;
+mod mcp_api;
 pub mod metrics;
 pub mod middleware;
 pub mod scan;

@@ -22,6 +22,13 @@ All notable changes to this project will be documented in this file.
   10-second clips instead of the whole film, lined up with the source frame by
   frame. `min_clip_vmaf_score` (80) sets the lowest score for any one clip.
 
+- **The whole API over MCP.** `alchemist_api_read` and `alchemist_api_change`
+  reach every REST operation the other tools do not cover, such as library
+  intelligence, all settings, health checks and re-checking skipped files.
+  Tokens, sign-in, first-run setup and file transfers are left out.
+- `lossless_audio` and `max_source_height` in the transcode settings API, and a
+  lossless audio choice in Settings → Transcoding.
+
 ### Changed
 
 - With the picture check on, `delete_source` deletes the original only after a

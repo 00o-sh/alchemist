@@ -55,7 +55,9 @@ tokens, add this to `config.toml` (it takes effect without a restart):
 allow_writes = true
 ```
 
-Agents cannot turn this on themselves: no MCP tool edits it.
+Agents cannot turn this on themselves: while it is off, no MCP tool changes
+anything. While it is on, an agent with a full-access token can change every
+setting and delete jobs, so give out such tokens with care.
 
 Each tool follows the same access rules as the REST route it stands for, so a
 read-only token sees only the tools its REST permissions allow, and
@@ -90,11 +92,23 @@ Write tools (only with `allow_writes = true`, full-access tokens only):
 | `alchemist_start_scan` | Scan the watch folders (`full: true` ignores cached probes) |
 | `alchemist_update_transcode_settings` | Change transcode settings; pass only the fields to change in `changes` |
 
+Everything else in the [REST API](/api) is an operation of one of two tools:
+
+| Tool | What it does | Token |
+|------|--------------|-------|
+| `alchemist_api_read` | Read library intelligence and health, detailed statistics, all settings, folders, profiles, notifications, schedule, hardware, GPU use and logs | each operation follows its REST route |
+| `alchemist_api_change` | Change settings, folders, profiles, notifications and the schedule; re-check skipped files; delete jobs, history and logs; self-test and updates | full access, with `allow_writes = true` |
+
+Their descriptions list the operations and what each one takes, for example
+`{"operation": "library_reanalyze"}` or
+`{"operation": "settings_files_update", "body": {"delete_source": true}}`.
+They run the same code as the REST request, and stored secrets stay masked.
+
 Write tools return the state after the action (the job's new status, the
 engine status, the saved settings) rather than a bare acknowledgement.
 
-There are deliberately no tools that delete jobs, clear history or logs,
-change notification or integration settings, or manage tokens.
+Left out on purpose: creating and revoking API tokens, signing in and out,
+first-run setup, the event stream, and file uploads and downloads.
 
 ## Planning a file: `alchemist_plan_file`
 

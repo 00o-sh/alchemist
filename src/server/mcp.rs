@@ -13,7 +13,7 @@
 //! requires).
 
 use super::middleware::{AuthPrincipal, PrincipalKind, principal_allows};
-use super::{AppState, api_error_response};
+use super::{AppState, api_error_response, mcp_api};
 use crate::db::ApiTokenAccessLevel;
 use crate::mcp::{
     ToolEffect, ToolHost, ToolOutcome, no_arguments, parse_bounded, plan_file_tool,
@@ -156,6 +156,8 @@ enum Access {
     Route(Method, &'static str),
     /// No REST route reads files by arbitrary path, so only full access.
     FullAccessOnly,
+    /// Each API operation is checked against its own route when it runs.
+    PerOperation,
 }
 
 struct ToolSpec {
@@ -392,6 +394,22 @@ fn tool_specs() -> Vec<ToolSpec> {
             effect: ToolEffect::Destructive,
             access: Access::Route(Method::POST, "/api/settings/transcode"),
         },
+        ToolSpec {
+            name: mcp_api::READ_TOOL,
+            title: "Read from the API",
+            description: "",
+            schema: || mcp_api::api_tool_schema(true),
+            effect: ToolEffect::Read,
+            access: Access::PerOperation,
+        },
+        ToolSpec {
+            name: mcp_api::CHANGE_TOOL,
+            title: "Change through the API",
+            description: "",
+            schema: || mcp_api::api_tool_schema(false),
+            effect: ToolEffect::Destructive,
+            access: Access::FullAccessOnly,
+        },
     ]
 }
 
@@ -417,6 +435,7 @@ impl ServerTools {
                 self.principal.kind,
                 PrincipalKind::Session | PrincipalKind::ApiToken(ApiTokenAccessLevel::FullAccess)
             ),
+            Access::PerOperation => true,
         }
     }
 
@@ -582,6 +601,10 @@ impl ServerTools {
                 .await?;
                 handler_json(settings::get_transcode_settings_handler(state()).await).await
             }
+            mcp_api::READ_TOOL | mcp_api::CHANGE_TOOL => {
+                let reads = name == mcp_api::READ_TOOL;
+                mcp_api::call(&self.state, self.principal, reads, arguments).await
+            }
             _ => Err(format!("Unknown tool: {name}")),
         }
     }
@@ -624,10 +647,15 @@ impl ToolHost for ServerTools {
                 if spec.name == "alchemist_plan_file" {
                     plan_file_tool_definition()
                 } else {
+                    let description = match spec.name {
+                        mcp_api::READ_TOOL => mcp_api::api_tool_description(true),
+                        mcp_api::CHANGE_TOOL => mcp_api::api_tool_description(false),
+                        _ => spec.description.to_string(),
+                    };
                     tool_definition(
                         spec.name,
                         spec.title,
-                        spec.description,
+                        &description,
                         (spec.schema)(),
                         spec.effect,
                     )
@@ -661,7 +689,7 @@ impl ToolHost for ServerTools {
 }
 
 /// The JSON a handler answered with, or its error message.
-async fn handler_json(response: impl IntoResponse) -> Result<Value, String> {
+pub(super) async fn handler_json(response: impl IntoResponse) -> Result<Value, String> {
     let response = response.into_response();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), MAX_HANDLER_RESPONSE_BYTES)
@@ -714,7 +742,7 @@ fn optional_string(arguments: &Value, key: &str) -> Result<Option<String>, Strin
 /// Applies `changes` over the current settings. Every key must already exist,
 /// so a misspelt field is an error rather than silently ignored. Objects
 /// (`stream_rules`) merge one level deep.
-fn merge_settings(
+pub(super) fn merge_settings(
     current: &mut Value,
     changes: &serde_json::Map<String, Value>,
 ) -> Result<(), String> {

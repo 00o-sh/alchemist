@@ -43,6 +43,7 @@ axum = { version = "0.8", features = ["macros", "multipart"] }
 rayon = "1.12"
 thiserror = "2.0.19"
 notify = { version = "9" }
+tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 rust-embed = { version = "8", features = ["axum"] }
 mime_guess = "2.0"
@@ -65,7 +66,6 @@ dirs = "7"
 
 [dev-dependencies]
 http-body-util = "0.1"
-tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 opt-level = 3
