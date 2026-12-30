@@ -1001,6 +1001,7 @@ async fn run() -> Result<()> {
                     {
                         Ok(all_dirs) => {
                             info!("Updating file watcher with {} directories", all_dirs.len());
+                            file_watcher.set_exclude_paths(&config_snapshot.scanner.exclude_paths);
                             if let Err(e) = file_watcher.watch(&all_dirs) {
                                 error!("Failed to update file watcher: {}", e);
                             }

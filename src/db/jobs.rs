@@ -332,6 +332,34 @@ impl Db {
         Ok(())
     }
 
+    /// Moves a job into `analyzing` for an analysis-only pass, unless it has
+    /// left the queue since the pass listed it (cancelled, or claimed by the
+    /// engine). Returns whether the job was taken.
+    pub async fn begin_analysis(&self, id: i64) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE jobs SET status = 'analyzing', updated_at = CURRENT_TIMESTAMP
+             WHERE id = ? AND archived = 0 AND status IN ('queued', 'failed')",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Ends an analysis-only pass for a job, unless something else (a cancel)
+    /// changed its state meanwhile. Returns whether the state was applied.
+    pub async fn finish_analysis(&self, id: i64, status: JobState) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE jobs SET status = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ? AND status = 'analyzing'",
+        )
+        .bind(status)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn set_job_input_metadata(
         &self,
         id: i64,

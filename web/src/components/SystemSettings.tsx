@@ -10,6 +10,7 @@ interface SystemSettingsPayload {
     conversion_upload_limit_gb: number;
     conversion_download_retention_hours: number;
     watch_enabled: boolean;
+    exclude_paths: string[];
     update_channel: "stable" | "rc" | "nightly";
     update_auto_check: boolean;
     update_check_interval_hours: number;
@@ -370,6 +371,19 @@ export default function SystemSettings() {
                             checked={settings.watch_enabled}
                             onChange={(checked) => updateSettings("watch_enabled", checked)}
                             label="Watch library folders"
+                        />
+                    </div>
+                    <div className="py-3">
+                        <label htmlFor="system-exclude-paths" className="text-sm font-medium text-helios-ink">Files and folders to leave alone</label>
+                        <p className="mt-0.5 text-[13px] text-helios-slate">One per line: a full path, or a name that applies in every folder. * matches anything.</p>
+                        <textarea
+                            id="system-exclude-paths"
+                            rows={4}
+                            spellCheck={false}
+                            value={settings.exclude_paths.join("\n")}
+                            onChange={(e) => updateSettings("exclude_paths", e.target.value.split("\n"))}
+                            placeholder={"/movies/The Flash (2023)\n*-trailer.*"}
+                            className="mt-2 w-full rounded-md border border-helios-line bg-helios-surface px-3 py-2 font-mono text-[13px] text-helios-ink"
                         />
                     </div>
                 </div>

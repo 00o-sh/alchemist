@@ -42,7 +42,8 @@ Each condition is evaluated in order. The first match wins.
 
 The video stream is already in the target codec at the required bit depth.
 
-- **AV1 / HEVC target:** skip if codec matches AND bit depth is 10-bit.
+- **AV1 target:** skip if codec matches, at any bit depth.
+- **HEVC target:** skip if codec matches AND bit depth is 10-bit.
 - **H.264 target:** skip if codec is h264 AND bit depth is 8-bit or lower.
 
 If the codec matches but the container does not (e.g. AV1 in an MP4, target MKV), the decision is **Remux** instead.

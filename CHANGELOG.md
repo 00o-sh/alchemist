@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Exclude list.** `[scanner] exclude_paths` (Settings → System) names files
+  and folders that Alchemist leaves alone: scans and the watcher ignore them,
+  the queue refuses them, and anything already queued is skipped.
+
+### Fixed
+
+- 8-bit AV1 files are no longer re-encoded to AV1.
+- A job cancelled while the library is being analyzed stays cancelled. The
+  analysis pass used to put it back in the queue.
+
 ## [1.0.0] - 2026-12-11
 
 Alchemist 1.0. These are all the changes since 0.3.5, tested as

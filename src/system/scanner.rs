@@ -137,6 +137,7 @@ impl LibraryScanner {
             let mut prune = PruneOptions {
                 enabled: prune_enabled,
                 last_scanned_by_root: HashMap::new(),
+                exclude_paths: config.read().await.scanner.exclude_paths.clone(),
             };
             if prune_enabled {
                 for (path, last_scanned) in last_scanned_map {

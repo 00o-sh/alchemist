@@ -78,6 +78,7 @@ manual update guidance instead.
 | `directories` | list | `[]` | Library directories to scan |
 | `watch_enabled` | bool | `false` | Enable realtime watch behavior for configured directories |
 | `extra_watch_dirs` | list | `[]` | Extra watch objects with `path` and `is_recursive` |
+| `exclude_paths` | list | `[]` | Files and folders to leave alone. A full path covers everything below it; a bare name covers every file or folder called that, ignoring case, with `*` and `?` as wildcards |
 
 ## `[notifications]`
 
