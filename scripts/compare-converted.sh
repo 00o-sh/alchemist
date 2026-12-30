@@ -94,8 +94,13 @@ while IFS= read -r new; do
         echo "$sound" | grep -qE 'Error while decoding|Error submitting packet|Invalid data found|ended prematurely|exceeds containing' &&
             bad="$bad; damaged sound"
         end=$(echo "$sound" | sed -n 's/^out_time_us=\([0-9]*\)$/\1/p' | tail -n 1)
-        awk -v e="${end:-0}" -v b="${b:-0}" 'BEGIN { exit !(e / 1000000 + 30 >= b) }' ||
-            bad="$bad; the sound ends at $(awk -v e="${end:-0}" 'BEGIN { print int(e / 1000000) }')s of ${b}s"
+        # A film may end with a stretch without sound: then the original's ends there too.
+        if ! awk -v e="${end:-0}" -v b="${b:-0}" 'BEGIN { exit !(e / 1000000 + 30 >= b) }'; then
+            olds=$($FFMPEG -hide_banner -nostdin -v error -progress pipe:1 -i "$old" -map 0:a -vn -sn -dn -f null - 2>/dev/null |
+                sed -n 's/^out_time_us=\([0-9]*\)$/\1/p' | tail -n 1)
+            awk -v e="${end:-0}" -v o="${olds:-0}" 'BEGIN { exit !(o > 0 && e + 30000000 >= o) }' ||
+                bad="$bad; the sound ends at $(awk -v e="${end:-0}" 'BEGIN { print int(e / 1000000) }')s of ${b}s"
+        fi
     fi
 
     clip=$(awk -v r="$fps" 'BEGIN { print int(5 * r) }')

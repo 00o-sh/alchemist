@@ -3248,8 +3248,12 @@ impl Pipeline {
                 Some(problem) => Some(problem),
                 None if actual.audio == 0 => None,
                 None => {
-                    crate::media::picture_check::audio_problem(output_path, metadata.duration_secs)
-                        .await
+                    crate::media::picture_check::audio_problem(
+                        output_path,
+                        &metadata.path,
+                        metadata.duration_secs,
+                    )
+                    .await
                 }
             },
         }
