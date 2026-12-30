@@ -28,7 +28,7 @@ tokio-test = "=0.4.5"
 tokio     = { version = "=1.53.3", features = ["full"] }
 mkv-element = { path = ".", features = ["tokio", "utils"] }
 remote-file = "=0.2.1"
-reqwest = { version = "=0.13.3", default-features = false, features = ["native-tls"] }
+reqwest = { version = "=0.13.6", default-features = false, features = ["native-tls"] }
 
 [build-dependencies]
 roxmltree = "0.21.1"
