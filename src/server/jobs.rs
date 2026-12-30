@@ -1024,6 +1024,7 @@ pub(crate) async fn engine_status_handler(State(state): State<Arc<AppState>>) ->
         "disk_block_reason": state.agent.disk_block_reason(),
         "mode": state.agent.current_mode().await.as_str(),
         "concurrent_limit": state.agent.concurrent_jobs_limit(),
+        "stages": state.agent.stage_counts(),
         "is_manual_override": state.agent.is_manual_override(),
         "hardware_pending": hardware_pending,
     }))

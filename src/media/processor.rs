@@ -4,6 +4,7 @@ use crate::db::{Db, EventChannels, JobEvent, SystemEvent};
 use crate::error::Result;
 use crate::media::pipeline::Pipeline;
 use crate::media::scanner::Scanner;
+use crate::media::stages::{JobSlot, JobStages, StageCounts};
 use crate::system::hardware::HardwareState;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +18,9 @@ pub struct Agent {
     config: Arc<RwLock<Config>>,
     hardware_state: HardwareState,
     event_channels: Arc<EventChannels>,
+    /// The encoders: `concurrent_jobs` permits.
     semaphore: Arc<Semaphore>,
+    stages: Arc<JobStages>,
     semaphore_limit: Arc<AtomicUsize>,
     held_permits: Arc<Mutex<Vec<OwnedSemaphorePermit>>>,
     paused: Arc<AtomicBool>,
@@ -53,18 +56,30 @@ impl Agent {
         let engine_mode = config_read.system.engine_mode;
         drop(config_read);
 
+        let semaphore = Arc::new(Semaphore::new(concurrent_jobs));
+        let paused = Arc::new(AtomicBool::new(false));
+        let scheduler_paused = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
+        let stages = Arc::new(JobStages::new(
+            semaphore.clone(),
+            paused.clone(),
+            scheduler_paused.clone(),
+            draining.clone(),
+        ));
+
         Self {
             db,
             orchestrator,
             config,
             hardware_state,
             event_channels,
-            semaphore: Arc::new(Semaphore::new(concurrent_jobs)),
+            semaphore,
+            stages,
             semaphore_limit: Arc::new(AtomicUsize::new(concurrent_jobs)),
             held_permits: Arc::new(Mutex::new(Vec::new())),
-            paused: Arc::new(AtomicBool::new(false)),
-            scheduler_paused: Arc::new(AtomicBool::new(false)),
-            draining: Arc::new(AtomicBool::new(false)),
+            paused,
+            scheduler_paused,
+            draining,
             manual_override: Arc::new(AtomicBool::new(false)),
             engine_mode: Arc::new(tokio::sync::RwLock::new(engine_mode)),
             dry_run,
@@ -315,6 +330,14 @@ impl Agent {
     /// Jobs being worked on, including the steps after their final state.
     pub fn jobs_in_flight(&self) -> usize {
         self.in_flight_jobs.load(Ordering::SeqCst)
+    }
+
+    /// How many jobs get ready, encode and are being finished. A job on the
+    /// CPU lane, which does all three by itself, counts as encoding.
+    pub fn stage_counts(&self) -> StageCounts {
+        let mut counts = self.stages.counts();
+        counts.encoding += self.cpu_lane_in_flight.load(Ordering::SeqCst);
+        counts
     }
 
     pub fn drain(&self) {
@@ -649,26 +672,13 @@ impl Agent {
                 continue;
             }
 
-            let permit = match self.semaphore.clone().acquire_owned().await {
-                Ok(permit) => permit,
-                Err(e) => {
-                    error!("Failed to acquire job permit: {}", e);
-                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
-            debug!(
-                "Worker slot acquired (in_flight={}, limit={})",
-                self.in_flight_jobs.load(Ordering::SeqCst),
-                self.concurrent_jobs_limit()
-            );
-
-            // Re-check drain after permit acquisition (belt-and-suspenders)
-            if self.is_draining() {
-                drop(permit);
-                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+            // Jobs wait for an encoder themselves, so only claim what can get
+            // ready now.
+            if !self.stages.can_prepare(self.concurrent_jobs_limit()) {
+                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
                 continue;
             }
+            let mut slot = JobSlot::prepare(self.stages.clone());
 
             let current_mode = *self.engine_mode.read().await;
             match self.db.claim_next_job_with_mode(current_mode).await {
@@ -697,8 +707,11 @@ impl Agent {
                         }
 
                         let _guard = InFlightGuard(counter);
-                        let _permit = permit;
-                        if let Err(e) = agent.process_job(job).instrument(job_span).await {
+                        if let Err(e) = agent
+                            .process_job_on(job, agent.pipeline(), &mut slot)
+                            .instrument(job_span)
+                            .await
+                        {
                             error!(job_id, "Job processing error: {}", e);
                         }
                         // _guard drops here automatically, even on panic
@@ -715,11 +728,11 @@ impl Agent {
                     {
                         let _ = self.event_channels.system.send(SystemEvent::EngineIdle);
                     }
-                    drop(permit);
+                    drop(slot);
                     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
                 }
                 Err(e) => {
-                    drop(permit);
+                    drop(slot);
                     error!("Database error in processor loop: {}", e);
                     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
                 }
@@ -786,7 +799,11 @@ impl Agent {
                             agent.cpu_lane_in_flight.clone(),
                         );
                         if let Err(e) = agent
-                            .process_job_on(job, agent.pipeline().for_cpu_lane())
+                            .process_job_on(
+                                job,
+                                agent.pipeline().for_cpu_lane(),
+                                &mut JobSlot::unlimited(),
+                            )
                             .instrument(job_span)
                             .await
                         {
@@ -806,10 +823,16 @@ impl Agent {
     }
 
     pub async fn process_job(&self, job: crate::db::Job) -> Result<()> {
-        self.process_job_on(job, self.pipeline()).await
+        self.process_job_on(job, self.pipeline(), &mut JobSlot::unlimited())
+            .await
     }
 
-    async fn process_job_on(&self, job: crate::db::Job, pipeline: Pipeline) -> Result<()> {
+    async fn process_job_on(
+        &self,
+        job: crate::db::Job,
+        pipeline: Pipeline,
+        slot: &mut JobSlot,
+    ) -> Result<()> {
         use crate::media::pipeline::JobFailure;
 
         let job_id = job.id;
@@ -817,7 +840,7 @@ impl Agent {
         // attempts made once it returns is the pre-run count plus one.
         let attempts_made = job.attempt_count.saturating_add(1);
 
-        match pipeline.process_job(job).await {
+        match pipeline.process_job_in(job, slot).await {
             Ok(()) => Ok(()),
             Err(failure) => {
                 let code = job_failure_code(&failure);
@@ -1204,6 +1227,124 @@ mod analysis_pass_tests {
 
         let _ = std::fs::remove_dir_all(temp_root);
         let _ = std::fs::remove_file(db_path);
+        Ok(())
+    }
+
+    /// The point of the finishing queue: with one encoder, the second film is
+    /// encoded while the first still waits to be joined and saved.
+    #[tokio::test]
+    async fn the_next_film_encodes_while_the_first_waits_to_be_finished() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("alchemist_stages_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root)?;
+        let db = Arc::new(crate::db::Db::new(&root.join("db").to_string_lossy()).await?);
+        let mut config = crate::config::Config::default();
+        config.transcode.concurrent_jobs = 1;
+        // Balanced mode runs one job per disk, whatever its stage.
+        config.system.engine_mode = crate::config::EngineMode::Throughput;
+        config.transcode.output_codec = crate::config::OutputCodec::H264;
+        config.transcode.min_file_size_mb = 0;
+        config.transcode.min_bpp_threshold = 0.0;
+        config.transcode.size_reduction_threshold = 0.0;
+        config.hardware.allow_cpu_encoding = true;
+        config.hardware.allow_cpu_fallback = true;
+        for name in ["a", "b"] {
+            let input = root.join(format!("{name}.mkv"));
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=320x180:rate=24:duration=5")
+                .args(["-c:v", "mpeg4", "-q:v", "1"])
+                .arg(&input)
+                .status()?;
+            anyhow::ensure!(made.success());
+            db.enqueue_job(
+                &input,
+                &root.join(format!("{name}-out.mkv")),
+                std::fs::metadata(&input)?.modified()?,
+            )
+            .await?;
+        }
+        let agent = Arc::new(
+            Agent::new(
+                db.clone(),
+                Arc::new(crate::Transcoder::new()),
+                Arc::new(RwLock::new(config)),
+                HardwareState::new(Some(HardwareInfo {
+                    vendor: Vendor::Cpu,
+                    device_path: None,
+                    supported_codecs: vec!["h264".to_string()],
+                    backends: Vec::new(),
+                    detection_notes: Vec::new(),
+                    selection_reason: String::new(),
+                    probe_summary: ProbeSummary::default(),
+                })),
+                Arc::new(crate::db::EventChannels::default()),
+                false,
+            )
+            .await,
+        );
+        let hold = agent.stages.finishers().acquire_many_owned(2).await?;
+        let engine = tokio::spawn(agent.clone().run_loop());
+
+        let second = std::time::Duration::from_secs(1);
+        let mut waited = 0;
+        while agent.stage_counts().finishing < 2 {
+            anyhow::ensure!(
+                agent.stage_counts().encoding <= 1,
+                "only one encoder was allowed"
+            );
+            waited += 1;
+            if waited >= 60 {
+                let jobs = db.get_jobs_by_ids(&[1, 2]).await?;
+                let jobs: Vec<_> = jobs
+                    .iter()
+                    .map(|job| (&job.input_path, job.status, &job.decision_reason))
+                    .collect();
+                anyhow::bail!("stuck at {:?}: {jobs:?}", agent.stage_counts());
+            }
+            tokio::time::sleep(second).await;
+        }
+        let done = db
+            .get_jobs_by_status(crate::db::JobState::Completed)
+            .await?;
+        assert!(done.is_empty(), "nothing could be finished yet");
+
+        drop(hold);
+        waited = 0;
+        while agent.jobs_in_flight() > 0 {
+            waited += 1;
+            anyhow::ensure!(waited < 60, "stuck at {:?}", agent.stage_counts());
+            tokio::time::sleep(second).await;
+        }
+        engine.abort();
+        let done = db
+            .get_jobs_by_status(crate::db::JobState::Completed)
+            .await?;
+        assert_eq!(done.len(), 2);
+        assert!(root.join("a-out.mkv").exists() && root.join("b-out.mkv").exists());
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_job_that_never_encoded_goes_back_as_if_untouched() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!("alchemist_back_{}", rand::random::<u64>()));
+        let db = crate::db::Db::new(&path.to_string_lossy()).await?;
+        db.enqueue_job(
+            std::path::Path::new("/m/a.mkv"),
+            std::path::Path::new("/m/a-out.mkv"),
+            std::time::SystemTime::UNIX_EPOCH,
+        )
+        .await?;
+        let claimed = db.claim_next_job().await?;
+        let id = claimed.map(|job| job.id).unwrap_or_default();
+        db.increment_attempt_count(id).await?;
+        assert!(db.return_to_queue(id).await?);
+        // Claimable at once: a job that was tried waits minutes first.
+        assert_eq!(db.claim_next_job().await?.map(|job| job.id), Some(id));
+        db.update_job_status(id, crate::db::JobState::Cancelled)
+            .await?;
+        assert!(!db.return_to_queue(id).await?, "a cancelled job stays so");
+        let _ = std::fs::remove_file(path);
         Ok(())
     }
 }
