@@ -99,6 +99,8 @@ pub struct FileWatcher {
     tx: mpsc::UnboundedSender<PendingEvent>,
     agent: Option<Arc<crate::media::processor::Agent>>,
     analysis_pending: Arc<AtomicBool>,
+    /// `scanner.exclude_paths`, shared with the running watcher.
+    exclude_paths: Arc<std::sync::RwLock<Vec<String>>>,
 }
 
 impl FileWatcher {
@@ -111,6 +113,7 @@ impl FileWatcher {
             tx,
             agent,
             analysis_pending: Arc::new(AtomicBool::new(false)),
+            exclude_paths: Arc::default(),
         };
         let agent_clone = watcher.agent.clone();
         let analysis_pending_clone = watcher.analysis_pending.clone();
@@ -213,6 +216,14 @@ impl FileWatcher {
         watcher
     }
 
+    /// Replaces the files and folders the watcher ignores.
+    pub fn set_exclude_paths(&self, patterns: &[String]) {
+        *self
+            .exclude_paths
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = patterns.to_vec();
+    }
+
     /// Update watched directories
     pub fn watch(&self, directories: &[WatchPath]) -> Result<()> {
         let mut inner = self
@@ -238,6 +249,7 @@ impl FileWatcher {
 
         // Create the watcher
         let tx_clone = self.tx.clone();
+        let exclude_paths = self.exclude_paths.clone();
         let watch_roots: Vec<WatchRoot> = directories
             .iter()
             .map(|watch| WatchRoot::new(watch.path.clone()))
@@ -270,6 +282,15 @@ impl FileWatcher {
                             let (source_root, hidden) =
                                 resolve_watch_root_and_hidden(&path, &watch_roots);
                             if hidden {
+                                continue;
+                            }
+                            let excluded = {
+                                let patterns = exclude_paths
+                                    .read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                crate::config::excluded_by(&patterns, &path).is_some()
+                            };
+                            if excluded {
                                 continue;
                             }
                             let _ = tx_clone.send(PendingEvent {
@@ -360,6 +381,7 @@ pub async fn refresh_from_sources(
     setup_required: bool,
 ) -> Result<()> {
     let dirs = resolve_watch_paths(db, config, setup_required).await?;
+    file_watcher.set_exclude_paths(&config.scanner.exclude_paths);
     file_watcher.watch(&dirs)
 }
 
@@ -701,6 +723,37 @@ mod tests {
                 .is_none(),
             "a file inside a hidden scratch directory must never be enqueued"
         );
+
+        watcher.watch(&[])?;
+        drop(db);
+        cleanup_paths(&[watch_dir, db_path]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn watcher_ignores_excluded_folders() -> anyhow::Result<()> {
+        let db_path = temp_db_path("alchemist_watcher_excluded");
+        let watch_dir = temp_watch_dir("alchemist_watch_excluded");
+        std::fs::create_dir_all(watch_dir.join("Extras"))?;
+
+        let db = Arc::new(Db::new(db_path.to_string_lossy().as_ref()).await?);
+        let watcher = FileWatcher::new(db.clone(), None);
+        watcher.set_exclude_paths(&["extras".to_string()]);
+        watcher.watch(&[WatchPath {
+            path: watch_dir.clone(),
+            recursive: true,
+        }])?;
+
+        // The excluded file goes first, so it would be queued by the time the
+        // other one is.
+        std::fs::write(watch_dir.join("Extras/clip.mp4"), b"excluded")?;
+        std::fs::write(watch_dir.join("movie.mp4"), b"source")?;
+        wait_for_queued_jobs(db.as_ref(), 1).await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let queued = db.get_jobs_by_status(crate::db::JobState::Queued).await?;
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].input_path.ends_with("movie.mp4"));
 
         watcher.watch(&[])?;
         drop(db);

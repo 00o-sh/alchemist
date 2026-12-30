@@ -212,6 +212,9 @@ pub(crate) struct SystemSettingsPayload {
     conversion_download_retention_hours: u32,
     #[serde(default)]
     watch_enabled: bool,
+    /// Files and folders left alone. Omitted: the saved list is kept.
+    #[serde(default)]
+    exclude_paths: Option<Vec<String>>,
     #[serde(default)]
     ui_theme: Option<String>,
     #[serde(default)]
@@ -239,6 +242,7 @@ pub(crate) async fn get_system_settings_handler(
         conversion_upload_limit_gb: config.system.conversion_upload_limit_gb,
         conversion_download_retention_hours: config.system.conversion_download_retention_hours,
         watch_enabled: config.scanner.watch_enabled,
+        exclude_paths: Some(config.scanner.exclude_paths.clone()),
         ui_theme: config.system.ui_theme.clone(),
         update_channel: config.updates.channel,
         update_auto_check: config.updates.auto_check,
@@ -286,6 +290,13 @@ pub(crate) async fn update_system_settings_handler(
     next_config.system.conversion_download_retention_hours =
         payload.conversion_download_retention_hours;
     next_config.scanner.watch_enabled = payload.watch_enabled;
+    if let Some(exclude_paths) = payload.exclude_paths {
+        next_config.scanner.exclude_paths = exclude_paths
+            .iter()
+            .map(|entry| entry.trim().to_string())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+    }
     next_config.system.ui_theme = payload.ui_theme;
     next_config.updates.channel = payload.update_channel;
     next_config.updates.auto_check = payload.update_auto_check;

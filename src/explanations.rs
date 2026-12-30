@@ -333,6 +333,18 @@ pub fn decision_from_legacy(action: &str, legacy_reason: &str) -> Explanation {
             .with_measured("container", json!(container))
             .with_measured("target_extension", json!(target_extension))
         }
+        "excluded_path" => {
+            let rule = measured_string(&measured, "rule").unwrap_or_default();
+            Explanation::new(
+                ExplanationCategory::Decision,
+                "excluded_path",
+                "On the exclude list",
+                format!("The exclude list covers this file ({rule}), so Alchemist leaves it alone."),
+                Some("Remove the entry in Settings -> System to include it.".to_string()),
+                legacy_reason,
+            )
+            .with_measured("rule", json!(rule))
+        }
         "above_max_resolution" => Explanation::new(
             ExplanationCategory::Decision,
             "above_max_resolution",

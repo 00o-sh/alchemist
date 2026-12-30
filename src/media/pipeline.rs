@@ -2188,9 +2188,17 @@ impl Pipeline {
     pub async fn analyze_job_only(&self, job: crate::db::Job) -> Result<()> {
         let job_id = job.id;
 
-        // Update status to analyzing
-        self.update_job_state(job_id, crate::db::JobState::Analyzing)
-            .await?;
+        // The pass listed this job a while ago; it may have been cancelled or
+        // claimed by the engine since. Taking it anyway would put a cancelled
+        // job back in the queue, or run a file twice.
+        if !self.db.begin_analysis(job_id).await? {
+            tracing::debug!(
+                job_id,
+                "Job left the queue before its analysis; skipping it."
+            );
+            return Ok(());
+        }
+        self.announce_job_state(job_id, crate::db::JobState::Analyzing);
 
         // Run ffprobe analysis
         let analyzer = crate::media::analyzer::FfmpegAnalyzer;
@@ -2215,7 +2223,7 @@ impl Pipeline {
                 // that set — without a decision row this job is re-selected on
                 // every pass, re-probing an unreadable file forever.
                 self.record_job_decision(job_id, "skip", &reason).await;
-                self.update_job_state(job_id, crate::db::JobState::Failed)
+                self.finish_analysis(job_id, crate::db::JobState::Failed)
                     .await?;
                 return Ok(());
             }
@@ -2237,7 +2245,7 @@ impl Pipeline {
                 // error, not a property of the file, so the job stays eligible for
                 // the next analysis pass. `_run_analysis_pass`'s per-pass seen-set
                 // is what stops it from spinning inside a single pass.
-                self.update_job_state(job_id, crate::db::JobState::Failed)
+                self.finish_analysis(job_id, crate::db::JobState::Failed)
                     .await?;
                 return Ok(());
             }
@@ -2262,7 +2270,7 @@ impl Pipeline {
                 // the auto-analysis batch stops re-selecting it (see the
                 // analysis_failed branch above).
                 self.record_job_decision(job_id, "skip", &reason).await;
-                self.update_job_state(job_id, crate::db::JobState::Failed)
+                self.finish_analysis(job_id, crate::db::JobState::Failed)
                     .await?;
                 return Ok(());
             }
@@ -2279,19 +2287,19 @@ impl Pipeline {
                     skip_code
                 );
                 self.record_job_decision(job_id, "skip", reason).await;
-                self.update_job_state(job_id, crate::db::JobState::Skipped)
+                self.finish_analysis(job_id, crate::db::JobState::Skipped)
                     .await?;
             }
             crate::media::pipeline::TranscodeDecision::Remux { reason } => {
                 self.record_job_decision(job_id, "transcode", reason).await;
                 // Leave as queued — will be picked up for remux when engine starts
-                self.update_job_state(job_id, crate::db::JobState::Queued)
+                self.finish_analysis(job_id, crate::db::JobState::Queued)
                     .await?;
             }
             crate::media::pipeline::TranscodeDecision::Transcode { reason } => {
                 self.record_job_decision(job_id, "transcode", reason).await;
                 // Leave as queued — will be picked up for encoding when engine starts
-                self.update_job_state(job_id, crate::db::JobState::Queued)
+                self.finish_analysis(job_id, crate::db::JobState::Queued)
                     .await?;
             }
         }
@@ -2933,6 +2941,22 @@ impl Pipeline {
             .event_channels
             .jobs
             .send(crate::db::JobEvent::StateChanged { job_id, status });
+        Ok(())
+    }
+
+    fn announce_job_state(&self, job_id: i64, status: crate::db::JobState) {
+        let _ = self
+            .event_channels
+            .jobs
+            .send(crate::db::JobEvent::StateChanged { job_id, status });
+    }
+
+    /// Ends an analysis-only pass for a job without undoing a cancel that came
+    /// in while the file was being probed.
+    async fn finish_analysis(&self, job_id: i64, status: crate::db::JobState) -> Result<()> {
+        if self.db.finish_analysis(job_id, status).await? {
+            self.announce_job_state(job_id, status);
+        }
         Ok(())
     }
 
@@ -5260,6 +5284,50 @@ mod tests {
         assert!(db.get_job_failure_explanation(job.id).await?.is_some());
 
         let _ = std::fs::remove_dir_all(temp_root);
+        let _ = std::fs::remove_file(db_path);
+        Ok(())
+    }
+
+    /// The analysis pass lists up to 100 jobs and works through them for
+    /// minutes. A job cancelled meanwhile must not go back into the queue.
+    #[tokio::test]
+    async fn analysis_leaves_a_job_cancelled_since_it_was_listed_alone() -> anyhow::Result<()> {
+        let db_path = std::env::temp_dir().join(format!(
+            "alchemist_analysis_cancelled_{}.db",
+            rand::random::<u64>()
+        ));
+        let db = Arc::new(Db::new(db_path.to_string_lossy().as_ref()).await?);
+        let input = std::path::Path::new("/nowhere/cancelled.mkv");
+        let output = std::path::Path::new("/nowhere/cancelled-alchemist.mkv");
+        db.enqueue_job(input, output, SystemTime::UNIX_EPOCH)
+            .await?;
+        let listed = db
+            .get_job_by_input_path("/nowhere/cancelled.mkv")
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing queued job"))?;
+
+        let pipeline = test_pipeline(db.clone(), false);
+        db.update_job_status(listed.id, crate::db::JobState::Cancelled)
+            .await?;
+        pipeline.analyze_job_only(listed.clone()).await?;
+        let status = db.get_job_by_id(listed.id).await?.map(|job| job.status);
+        assert_eq!(status, Some(crate::db::JobState::Cancelled));
+
+        // Cancelled while its file was being probed: the result is dropped.
+        db.update_job_status(listed.id, crate::db::JobState::Queued)
+            .await?;
+        assert!(db.begin_analysis(listed.id).await?);
+        db.update_job_status(listed.id, crate::db::JobState::Cancelled)
+            .await?;
+        assert!(
+            !db.finish_analysis(listed.id, crate::db::JobState::Queued)
+                .await?
+        );
+        let status = db.get_job_by_id(listed.id).await?.map(|job| job.status);
+        assert_eq!(status, Some(crate::db::JobState::Cancelled));
+
+        drop(pipeline);
+        drop(db);
         let _ = std::fs::remove_file(db_path);
         Ok(())
     }

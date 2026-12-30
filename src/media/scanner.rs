@@ -33,6 +33,8 @@ pub struct BoundedScanResult {
 pub struct PruneOptions {
     pub enabled: bool,
     pub last_scanned_by_root: HashMap<PathBuf, i64>,
+    /// `scanner.exclude_paths`: files and folders never reported.
+    pub exclude_paths: Vec<String>,
 }
 
 impl Default for Scanner {
@@ -161,6 +163,7 @@ impl Scanner {
             };
 
             let root_for_filter = dir.clone();
+            let exclude_paths = prune.exclude_paths.clone();
             let prune_enabled = prune.enabled;
             let last_scanned = prune
                 .last_scanned_by_root
@@ -179,6 +182,9 @@ impl Scanner {
                 // for a directory here stops the walk from descending into
                 // it at all, rather than filtering its contents out later.
                 if has_hidden_component(entry.path(), &root_for_filter) {
+                    return false;
+                }
+                if crate::config::excluded_by(&exclude_paths, entry.path()).is_some() {
                     return false;
                 }
 
@@ -330,6 +336,39 @@ mod tests {
         let roots = vec![PathBuf::from("/media"), PathBuf::from("/media/movies")];
         let resolved = resolve_source_root(Path::new("/media/movies/action/example.mkv"), &roots);
         assert_eq!(resolved, Some(PathBuf::from("/media/movies")));
+    }
+
+    #[test]
+    fn excluded_folders_and_files_are_not_reported() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("alchemist_excl_{}", rand::random::<u64>()));
+        for file in [
+            "Keep/a.mkv",
+            "Keep/Extras/b.mkv",
+            "Disc/c.mkv",
+            "Keep/d-trailer.mkv",
+        ] {
+            let path = root.join(file);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, b"x")?;
+        }
+        let options = PruneOptions {
+            exclude_paths: vec![
+                "extras".to_string(),
+                root.join("Disc").to_string_lossy().into_owned(),
+                "*-trailer.mkv".to_string(),
+            ],
+            ..Default::default()
+        };
+        let found: Vec<_> = Scanner::new()
+            .scan_with_options(vec![(root.clone(), true)], &options)
+            .into_iter()
+            .map(|media| media.path)
+            .collect();
+        fs::remove_dir_all(&root)?;
+        assert_eq!(found, vec![root.join("Keep/a.mkv")]);
+        Ok(())
     }
 
     #[test]
@@ -541,6 +580,7 @@ mod tests {
         let mut prune = PruneOptions {
             enabled: true,
             last_scanned_by_root: HashMap::new(),
+            exclude_paths: Vec::new(),
         };
         prune
             .last_scanned_by_root
@@ -589,6 +629,7 @@ mod tests {
         let prune = PruneOptions {
             enabled: false,
             last_scanned_by_root: HashMap::new(),
+            exclude_paths: Vec::new(),
         };
         let found = scanner.scan_with_options(vec![(root.clone(), true)], &prune);
         assert!(

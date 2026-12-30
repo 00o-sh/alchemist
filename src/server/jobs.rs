@@ -189,6 +189,22 @@ pub(crate) async fn enqueue_job_from_submitted_path(
         ));
     }
 
+    let excluded_by = {
+        let config = state.config.read().await;
+        config
+            .scanner
+            .excluded_by(&requested_path)
+            .or_else(|| config.scanner.excluded_by(&canonical_path))
+            .map(str::to_string)
+    };
+    if let Some(entry) = excluded_by {
+        return Err((
+            StatusCode::CONFLICT,
+            "ENQUEUE_PATH_EXCLUDED",
+            format!("This file is excluded by scanner.exclude_paths ({entry})."),
+        ));
+    }
+
     let extension = canonical_path
         .extension()
         .and_then(|value| value.to_str())

@@ -2412,6 +2412,40 @@ async fn transcode_settings_round_trip_subtitle_mode()
 }
 
 #[tokio::test]
+async fn system_settings_save_the_exclude_list_and_keep_it_when_omitted()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let (state, app, config_path, db_path) = build_test_app(false, 8, |_| {}).await?;
+    let token = create_session(state.db.as_ref()).await?;
+    let base = json!({
+        "monitoring_poll_interval": 2.0,
+        "conversion_upload_limit_gb": 12,
+        "conversion_download_retention_hours": 6
+    });
+    let post = |body: serde_json::Value| {
+        app.clone().oneshot(auth_json_request(
+            Method::POST,
+            "/api/settings/system",
+            &token,
+            body,
+        ))
+    };
+
+    let mut with_list = base.clone();
+    with_list["exclude_paths"] = json!([" Extras ", ""]);
+    assert_eq!(post(with_list).await?.status(), StatusCode::OK);
+    assert_eq!(post(base.clone()).await?.status(), StatusCode::OK);
+    let persisted = crate::config::Config::load(config_path.as_path())?;
+    assert_eq!(persisted.scanner.exclude_paths, vec!["Extras".to_string()]);
+
+    let mut invalid = base;
+    invalid["exclude_paths"] = json!(["movies/Extras"]);
+    assert_eq!(post(invalid).await?.status(), StatusCode::BAD_REQUEST);
+
+    cleanup_paths(&[config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn system_settings_round_trip_watch_enabled()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (state, app, config_path, db_path) = build_test_app(false, 8, |config| {

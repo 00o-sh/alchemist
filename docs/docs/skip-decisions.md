@@ -27,10 +27,17 @@ Structured explanation fields:
 
 ### already_target_codec
 
-The file is already in the target codec at 10-bit depth.
+The file is already in the target codec: AV1 at any bit depth,
+HEVC at 10-bit, H.264 at 8-bit.
 Re-encoding would not save meaningful space.
 
 **Action:** None. Correct behavior.
+
+### excluded_path
+
+An entry in `[scanner] exclude_paths` covers the file.
+
+**Action:** None, or remove the entry in **Settings → System**.
 
 ### bpp_below_threshold
 

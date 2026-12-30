@@ -134,6 +134,7 @@ impl ConfigWizard {
                 watch_enabled: false,
                 extra_watch_dirs: Vec::new(),
                 aggressive_directory_pruning: false,
+                exclude_paths: Vec::new(),
             },
             notifications: crate::config::NotificationsConfig::default(),
             files: crate::config::FileSettingsConfig::default(),

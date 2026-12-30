@@ -57,6 +57,15 @@ impl Planner for BasicPlanner {
         let requested_codec = profile
             .map(|profile| output_codec_from_profile(&profile.codec))
             .unwrap_or(self.config.transcode.output_codec);
+        if let Some(entry) = self.config.scanner.excluded_by(&analysis.metadata.path) {
+            return Ok(skip_plan(
+                format!("excluded_path|rule={entry}"),
+                container,
+                requested_codec,
+                self.config.transcode.allow_fallback,
+                self.config.transcode.threads,
+            ));
+        }
         let quality_profile = profile
             .map(|profile| quality_profile_from_profile(&profile.quality_profile))
             .unwrap_or(self.config.transcode.quality_profile);
@@ -323,11 +332,16 @@ fn should_transcode(
     }
 
     let already_target_codec_reason = if metadata.codec_name.eq_ignore_ascii_case(target_codec_str)
-        && metadata.bit_depth == Some(10)
+        // AV1 at any depth: re-encoding an 8-bit AV1 file to AV1 only loses
+        // quality, and our own encodes of 8-bit sources are 8-bit.
+        && (target_codec == OutputCodec::Av1 || metadata.bit_depth == Some(10))
     {
-        Some(format!(
-            "already_target_codec|codec={target_codec_str},bit_depth=10"
-        ))
+        Some(match metadata.bit_depth {
+            Some(depth) => {
+                format!("already_target_codec|codec={target_codec_str},bit_depth={depth}")
+            }
+            None => format!("already_target_codec|codec={target_codec_str}"),
+        })
     } else if target_codec == OutputCodec::H264
         && metadata.codec_name.eq_ignore_ascii_case("h264")
         && metadata.bit_depth.is_some_and(|depth| depth <= 8)
@@ -2058,6 +2072,44 @@ mod tests {
         source.metadata.container = "matroska".to_string();
         let decision = should_transcode(&source, &config(), OutputCodec::Av1, "mkv");
         assert!(matches!(decision, TranscodeDecision::Skip { .. }));
+    }
+
+    #[test]
+    fn av1_is_never_re_encoded_to_av1_whatever_its_bit_depth() {
+        for depth in [Some(8), Some(10), Some(12), None] {
+            let mut source = analysis();
+            source.metadata.codec_name = "av1".to_string();
+            source.metadata.container = "matroska".to_string();
+            source.metadata.bit_depth = depth;
+            let decision = should_transcode(&source, &config(), OutputCodec::Av1, "mkv");
+            let TranscodeDecision::Skip { reason } = decision else {
+                panic!("expected a skip at bit depth {depth:?}");
+            };
+            assert!(reason.starts_with("already_target_codec|"), "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn excluded_files_are_skipped_before_anything_else() {
+        let mut config = config();
+        config.scanner.exclude_paths = vec!["Extras".to_string()];
+        let planner = BasicPlanner::new(Arc::new(config), None);
+        let mut source = analysis();
+        source.metadata.path = std::path::PathBuf::from("/movies/A/extras/clip.mkv");
+        let plan = planner
+            .plan(
+                &source,
+                Path::new("/movies/A/extras/clip-alchemist.mkv"),
+                None,
+            )
+            .await;
+        let Ok(plan) = plan else {
+            panic!("planning failed");
+        };
+        let TranscodeDecision::Skip { reason } = plan.decision else {
+            panic!("expected a skip");
+        };
+        assert_eq!(reason, "excluded_path|rule=Extras");
     }
 
     #[test]

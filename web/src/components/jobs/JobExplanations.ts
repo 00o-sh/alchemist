@@ -68,6 +68,13 @@ export function humanizeSkipReason(reason: string): ExplanationView {
                 `This file is already encoded as ${measured.codec ?? "the target codec"}${measured.bit_depth ? ` at ${measured.bit_depth}-bit` : ""}. Re-encoding would waste time and could reduce quality.`,
                 null,
             );
+        case "excluded_path":
+            return makeDecision(
+                "excluded_path",
+                "On the exclude list",
+                `The exclude list covers this file (${measured.rule ?? "unknown entry"}), so Alchemist leaves it alone.`,
+                "Remove the entry in Settings -> System to include it.",
+            );
         case "already_target_codec_wrong_container":
             return makeDecision(
                 "already_target_codec_wrong_container",

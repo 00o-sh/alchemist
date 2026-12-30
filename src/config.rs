@@ -342,6 +342,69 @@ pub struct ScannerConfig {
     /// the safe-incremental probe-cache shortcut handles them instead.
     #[serde(default)]
     pub aggressive_directory_pruning: bool,
+    /// Files and folders Alchemist leaves alone. An absolute path covers that
+    /// file or folder and everything below it. A bare name covers every file
+    /// or folder called that, in any library, ignoring case; `*` stands for
+    /// any run of characters and `?` for one.
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+}
+
+impl ScannerConfig {
+    /// The `exclude_paths` entry that covers `path`, if any.
+    pub fn excluded_by(&self, path: &Path) -> Option<&str> {
+        excluded_by(&self.exclude_paths, path)
+    }
+}
+
+/// The entry of `patterns` that covers `path`, if any. See
+/// [`ScannerConfig::exclude_paths`] for what an entry can be.
+pub fn excluded_by<'a>(patterns: &'a [String], path: &Path) -> Option<&'a str> {
+    patterns
+        .iter()
+        .map(|pattern| pattern.trim())
+        .filter(|pattern| !pattern.is_empty())
+        .find(|pattern| {
+            let as_path = Path::new(pattern);
+            if as_path.is_absolute() {
+                return path.starts_with(as_path);
+            }
+            path.components().any(|component| {
+                matches!(component, std::path::Component::Normal(name)
+                    if wildcard_matches(pattern, &name.to_string_lossy()))
+            })
+        })
+}
+
+/// Whole-name match, ignoring case, with `*` and `?`.
+fn wildcard_matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
+    let name: Vec<char> = name.to_lowercase().chars().collect();
+    let (mut p, mut n) = (0, 0);
+    // Where to resume after the last `*`: the pattern position after it and
+    // the first name character it has not yet swallowed.
+    let mut retry: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                p += 1;
+                retry = Some((p, n));
+            }
+            Some(&c) if c == '?' || c == name[n] => {
+                p += 1;
+                n += 1;
+            }
+            _ => match retry {
+                Some((after_star, swallowed)) => {
+                    p = after_star;
+                    n = swallowed + 1;
+                    retry = Some((p, n));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -1121,6 +1184,7 @@ impl Default for Config {
                 watch_enabled: false,
                 extra_watch_dirs: Vec::new(),
                 aggressive_directory_pruning: false,
+                exclude_paths: Vec::new(),
             },
             notifications: NotificationsConfig::default(),
             files: FileSettingsConfig::default(),
@@ -1275,6 +1339,18 @@ impl Config {
                 "min_vmaf_score must be between 0.0 and 100.0, got {}",
                 self.quality.min_vmaf_score
             );
+        }
+
+        for entry in &self.scanner.exclude_paths {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                anyhow::bail!("scanner.exclude_paths entries must not be empty");
+            }
+            if !Path::new(entry).is_absolute() && entry.contains(['/', '\\']) {
+                anyhow::bail!(
+                    "scanner.exclude_paths entry '{entry}' must be an absolute path or a single file or folder name"
+                );
+            }
         }
 
         if let Some(vmaf_min_score) = self.transcode.vmaf_min_score
@@ -1507,6 +1583,48 @@ mod tests {
             config.notifications.targets[0].events,
             vec!["encode.completed".to_string(), "encode.failed".to_string()]
         );
+    }
+
+    #[test]
+    fn exclude_paths_cover_folders_and_names() {
+        let patterns: Vec<String> = ["/movies/The Flash (2023)", "BDMV", "*-trailer.*", " "]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let hit = |path: &str| excluded_by(&patterns, Path::new(path)).map(str::to_string);
+
+        assert_eq!(
+            hit("/movies/The Flash (2023)/STREAM/1.m2ts").as_deref(),
+            Some("/movies/The Flash (2023)")
+        );
+        // A folder whose name only starts the same is a different folder.
+        assert_eq!(hit("/movies/The Flash (2023) Extended/a.mkv"), None);
+        assert_eq!(hit("/tv/Show/bdmv/a.mkv").as_deref(), Some("BDMV"));
+        assert_eq!(
+            hit("/movies/A/A-Trailer.mkv").as_deref(),
+            Some("*-trailer.*")
+        );
+        assert_eq!(hit("/movies/A/A.mkv"), None);
+    }
+
+    #[test]
+    fn wildcards_match_whole_names_only() {
+        assert!(wildcard_matches("a*b*c", "aXXbYYbZc"));
+        assert!(wildcard_matches("*", ""));
+        assert!(wildcard_matches("s??e01", "S01E01"));
+        assert!(!wildcard_matches("extras", "extras2"));
+        assert!(!wildcard_matches("a*b", "abc"));
+    }
+
+    #[test]
+    fn exclude_paths_reject_entries_that_could_never_match() {
+        let mut config = Config::default();
+        config.scanner.exclude_paths = vec!["movies/The Flash".to_string()];
+        assert!(config.validate().is_err());
+        config.scanner.exclude_paths = vec!["".to_string()];
+        assert!(config.validate().is_err());
+        config.scanner.exclude_paths = vec!["Extras".to_string()];
+        assert!(config.validate().is_ok());
     }
 
     #[test]

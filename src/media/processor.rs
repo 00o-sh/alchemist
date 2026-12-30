@@ -191,9 +191,13 @@ impl Agent {
         // Notify scan started via typed channel
         let _ = self.event_channels.system.send(SystemEvent::ScanStarted);
 
+        let options = crate::media::scanner::PruneOptions {
+            exclude_paths: self.config.read().await.scanner.exclude_paths.clone(),
+            ..Default::default()
+        };
         let files = tokio::task::spawn_blocking(move || {
-            let scanner = Scanner::new();
-            scanner.scan(directories)
+            let targets = directories.into_iter().map(|dir| (dir, true)).collect();
+            Scanner::new().scan_with_options(targets, &options)
         })
         .await
         .map_err(|e| crate::error::AlchemistError::Unknown(format!("scan task failed: {}", e)))?;
