@@ -3,6 +3,7 @@ pub mod executor;
 pub mod ffmpeg;
 pub mod health;
 pub mod log_filter;
+pub mod picture_check;
 pub mod pipeline;
 pub mod plan_preview;
 pub mod planner;

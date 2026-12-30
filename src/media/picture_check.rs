@@ -1,0 +1,502 @@
+//! Compares an encode with its source on a few short clips.
+//!
+//! Scoring a whole film with VMAF takes about as long as playing it, so the
+//! check scores clips spread through it. Joined segments can sit a frame or
+//! two off the source; comparing each frame with its neighbour scores a perfect
+//! encode in the 20s. Each clip is therefore lined up first, by PSNR on a small
+//! picture, and then scored.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
+use tokio::sync::OnceCell;
+
+/// Names an FFmpeg to score with, when the one that encodes has no libvmaf.
+const SCORING_FFMPEG_ENV: &str = "ALCHEMIST_VMAF_FFMPEG";
+const CLIPS: usize = 5;
+const CLIP_SECS: f64 = 10.0;
+/// How many frames either way a clip may sit off the source.
+const MAX_SHIFT: usize = 3;
+/// Clips keep this far from a join, where the shift can change midway.
+const JOIN_MARGIN_SECS: f64 = 2.0;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
+/// VMAF of each clip, in film order. Never empty.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureScore {
+    clips: Vec<f64>,
+}
+
+impl PictureScore {
+    pub fn average(&self) -> f64 {
+        self.clips.iter().sum::<f64>() / self.clips.len() as f64
+    }
+
+    pub fn lowest(&self) -> f64 {
+        self.clips.iter().copied().fold(f64::INFINITY, f64::min)
+    }
+
+    pub fn clip_count(&self) -> usize {
+        self.clips.len()
+    }
+}
+
+/// What to compare.
+#[derive(Debug, Clone, Copy)]
+pub struct PictureCheck<'a> {
+    pub source: &'a Path,
+    /// The analyzed stream the encode was made from.
+    pub source_video_stream_index: Option<usize>,
+    pub encoded: &'a Path,
+    pub duration_secs: f64,
+    pub fps: f64,
+    /// Length of the separately encoded parts, joined afterwards.
+    pub segment_secs: f64,
+}
+
+impl PictureCheck<'_> {
+    /// Scores every clip, or says why it could not. A clip that cannot be
+    /// scored fails the whole check: skipping it could hide the damaged one.
+    pub async fn run(&self) -> Result<PictureScore, String> {
+        let ffmpeg = scoring_ffmpeg()
+            .await
+            .ok_or("no FFmpeg with the libvmaf filter was found")?;
+        let clips = clip_starts(self.duration_secs, self.segment_secs);
+        if clips.is_empty() {
+            return Err("the length of the film is unknown or too short".to_string());
+        }
+        let mut scores = Vec::with_capacity(clips.len());
+        for start in clips {
+            let score = self
+                .score_clip(ffmpeg, start)
+                .await
+                .map_err(|err| format!("the clip at {start:.0} s could not be scored: {err}"))?;
+            scores.push(score);
+        }
+        Ok(PictureScore { clips: scores })
+    }
+
+    async fn score_clip(&self, ffmpeg: &str, start: f64) -> Result<f64, String> {
+        let shift = self.find_shift(ffmpeg, start).await?;
+        let frames = self.clip_frames();
+        let threads = std::thread::available_parallelism().map_or(4, usize::from);
+        let graph = format!(
+            "[0:v:0]{},format=yuv420p[encoded];[1:{}]{},format=yuv420p[source];\
+             [encoded][source]libvmaf=n_threads={threads}",
+            pick_frames(MAX_SHIFT, frames),
+            self.source_stream(),
+            pick_frames(shift, frames),
+        );
+        let log = self
+            .compare(ffmpeg, start, &graph, &["-f", "null", "-"])
+            .await?;
+        parse_vmaf(&log).ok_or_else(|| "FFmpeg reported no VMAF score".to_string())
+    }
+
+    /// The first source frame that lines up with the encode's `MAX_SHIFT`th.
+    async fn find_shift(&self, ffmpeg: &str, start: f64) -> Result<usize, String> {
+        let frames = self.clip_frames();
+        let candidates = 2 * MAX_SHIFT + 1;
+        let labels = |name: char| {
+            (0..candidates)
+                .map(|index| format!("[{name}{index}]"))
+                .collect::<String>()
+        };
+        let small = "scale=480:270:flags=fast_bilinear,format=gray";
+        let mut graph = format!(
+            "[0:v:0]{},{small},split={candidates}{};[1:{}]{small},split={candidates}{}",
+            pick_frames(MAX_SHIFT, frames),
+            labels('e'),
+            self.source_stream(),
+            labels('s'),
+        );
+        let mut outputs = Vec::new();
+        for index in 0..candidates {
+            graph.push_str(&format!(
+                ";[s{index}]{}[t{index}];[e{index}][t{index}]psnr@shift{index}[o{index}]",
+                pick_frames(index, frames)
+            ));
+            outputs.extend(["-map".to_string(), format!("[o{index}]")]);
+            outputs.extend(["-f", "null", "-"].map(str::to_string));
+        }
+        let outputs: Vec<&str> = outputs.iter().map(String::as_str).collect();
+        let log = self.compare(ffmpeg, start, &graph, &outputs).await?;
+        best_shift(&log, candidates).ok_or_else(|| "the clip could not be lined up".to_string())
+    }
+
+    async fn compare(
+        &self,
+        ffmpeg: &str,
+        start: f64,
+        graph: &str,
+        outputs: &[&str],
+    ) -> Result<String, String> {
+        let start = format!("{start:.3}");
+        // A second more than needed covers the shifted frames.
+        let length = format!("{:.3}", CLIP_SECS + 1.0);
+        let mut command = Command::new(ffmpeg);
+        command.args(["-hide_banner", "-nostdin", "-nostats"]);
+        for input in [self.encoded, self.source] {
+            command
+                .args(["-ss", &start, "-t", &length, "-an", "-sn", "-dn", "-i"])
+                .arg(input);
+        }
+        command
+            .args(["-filter_complex", graph])
+            .args(outputs)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(COMMAND_TIMEOUT, command.output())
+            .await
+            .map_err(|_| "FFmpeg took too long".to_string())?
+            .map_err(|err| format!("FFmpeg did not start: {err}"))?;
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        if output.status.success() {
+            Ok(log)
+        } else {
+            let last = log.lines().last().unwrap_or_default().trim();
+            Err(format!("FFmpeg failed: {last}"))
+        }
+    }
+
+    fn source_stream(&self) -> String {
+        super::ffmpeg::source_video_stream_spec(self.source_video_stream_index)
+    }
+
+    fn clip_frames(&self) -> usize {
+        let fps = if self.fps.is_finite() && self.fps > 0.0 {
+            self.fps
+        } else {
+            24.0
+        };
+        let secs = CLIP_SECS.min(self.duration_secs / 2.0);
+        ((secs * fps) as usize).max(1)
+    }
+}
+
+/// Filter chain keeping `count` frames from `first` on, numbered afresh so that
+/// both sides pair up by position and not by rounded timestamps.
+fn pick_frames(first: usize, count: usize) -> String {
+    format!(
+        "trim=start_frame={first}:end_frame={},setpts=N/24/TB",
+        first + count
+    )
+}
+
+/// Where the clips start: spread evenly, each clear of the joins.
+fn clip_starts(duration_secs: f64, segment_secs: f64) -> Vec<f64> {
+    if !duration_secs.is_finite() || duration_secs < 2.0 {
+        return Vec::new();
+    }
+    // One clip per half minute, so that a short video is not scored twice over.
+    let count = ((duration_secs / 30.0) as usize).clamp(1, CLIPS);
+    let clip = CLIP_SECS.min(duration_secs / 2.0);
+    (0..count)
+        .map(|index| {
+            let middle = duration_secs * (2 * index + 1) as f64 / (2 * count) as f64;
+            let start = middle - clip / 2.0;
+            if segment_secs < 2.0 * (clip + 2.0 * JOIN_MARGIN_SECS) {
+                return start;
+            }
+            let segment = (middle / segment_secs).floor() * segment_secs;
+            let earliest = segment + JOIN_MARGIN_SECS;
+            let latest = segment + segment_secs - clip - 1.0 - JOIN_MARGIN_SECS;
+            start.clamp(earliest, latest)
+        })
+        .map(|start| start.clamp(0.0, (duration_secs - clip - 1.0).max(0.0)))
+        .collect()
+}
+
+/// The PSNR filter instance (`psnr@shiftN`) with the highest average.
+fn best_shift(log: &str, candidates: usize) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for index in 0..candidates {
+        let instance = format!("psnr@shift{index} ");
+        let average = log
+            .lines()
+            .find(|line| line.contains(&instance) && line.contains("average:"))?
+            .split("average:")
+            .nth(1)?
+            .split_whitespace()
+            .next()?
+            .parse::<f64>()
+            .ok()?;
+        if best.is_none_or(|(_, highest)| average > highest) {
+            best = Some((index, average));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+fn parse_vmaf(log: &str) -> Option<f64> {
+    log.lines()
+        .rev()
+        .find_map(|line| line.split("VMAF score:").nth(1))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether an FFmpeg that can compute VMAF is installed.
+pub async fn can_score() -> bool {
+    scoring_ffmpeg().await.is_some()
+}
+
+/// The first FFmpeg that can compute VMAF. Many builds, jellyfin-ffmpeg among
+/// them, cannot.
+async fn scoring_ffmpeg() -> Option<&'static str> {
+    static FOUND: OnceCell<Option<String>> = OnceCell::const_new();
+    FOUND
+        .get_or_init(|| async {
+            let configured = std::env::var(SCORING_FFMPEG_ENV).ok();
+            let candidates = configured
+                .into_iter()
+                .chain(["ffmpeg-vmaf".to_string(), "ffmpeg".to_string()]);
+            for candidate in candidates {
+                let filters = Command::new(&candidate)
+                    .args(["-hide_banner", "-filters"])
+                    .stdin(Stdio::null())
+                    .output()
+                    .await;
+                if filters.is_ok_and(|output| {
+                    String::from_utf8_lossy(&output.stdout).contains(" libvmaf ")
+                }) {
+                    return Some(candidate);
+                }
+            }
+            None
+        })
+        .await
+        .as_deref()
+}
+
+/// How much sooner than the film the sound may end.
+const AUDIO_END_GAP_SECS: f64 = 30.0;
+
+/// Decodes every audio track of `path` and says what went wrong, if anything.
+/// The stream counts and the length can be right in a file whose sound does
+/// not decode.
+pub async fn audio_problem(path: &Path, duration_secs: f64) -> Option<String> {
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-hide_banner", "-nostdin", "-nostats", "-v", "error"])
+        .args(["-progress", "pipe:1", "-i"])
+        .arg(path)
+        .args(["-map", "0:a?", "-vn", "-sn", "-dn", "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(COMMAND_TIMEOUT, command.output()).await {
+        Err(_) => return Some("checking its audio took too long".to_string()),
+        Ok(Err(err)) => return Some(format!("its audio could not be checked: {err}")),
+        Ok(Ok(output)) => output,
+    };
+    let log = String::from_utf8_lossy(&output.stderr);
+    // FFmpeg skips what it cannot read or decode and still exits with success.
+    const SIGNS: [&str; 5] = [
+        "Error while decoding",
+        "Error submitting packet",
+        "Invalid data found",
+        "exceeds containing master element",
+        "File ended prematurely",
+    ];
+    let decode_error = log
+        .lines()
+        .find(|line| SIGNS.iter().any(|sign| line.contains(sign)));
+    if let Some(line) = decode_error {
+        return Some(format!("its audio does not decode: {}", line.trim()));
+    }
+    if !output.status.success() {
+        let line = log.lines().next().unwrap_or("unknown error").trim();
+        return Some(format!("its audio does not decode: {line}"));
+    }
+    let decoded_secs = decoded_seconds(&String::from_utf8_lossy(&output.stdout))?;
+    (decoded_secs + AUDIO_END_GAP_SECS.min(duration_secs / 4.0) < duration_secs)
+        .then(|| format!("its audio ends at {decoded_secs:.0} s of {duration_secs:.0} s"))
+}
+
+/// The last `out_time_us` of FFmpeg's progress report. `None` when it never
+/// reported a time, as for a file without audio.
+fn decoded_seconds(progress: &str) -> Option<f64> {
+    progress
+        .lines()
+        .rev()
+        .find_map(|line| {
+            line.strip_prefix("out_time_us=")?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+        .map(|micros| micros / 1_000_000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clips_are_spread_out_and_clear_of_the_joins() {
+        let starts = clip_starts(6000.0, 600.0);
+        assert_eq!(starts.len(), 5);
+        for start in &starts {
+            let into_segment = start % 600.0;
+            assert!(into_segment >= 2.0, "{start}");
+            assert!(into_segment + CLIP_SECS + 1.0 <= 598.0, "{start}");
+        }
+        assert!(starts.windows(2).all(|pair| pair[1] - pair[0] > 600.0));
+        assert!(starts[0] < 700.0 && starts[4] > 5300.0, "{starts:?}");
+    }
+
+    #[test]
+    fn clips_stay_inside_short_videos() {
+        for duration in [2.0, 9.0, 31.0, 75.0, 603.0] {
+            let clip = CLIP_SECS.min(duration / 2.0);
+            for start in clip_starts(duration, 600.0) {
+                assert!(
+                    start >= 0.0 && start + clip <= duration,
+                    "{duration}: {start}"
+                );
+            }
+        }
+        assert!(clip_starts(0.0, 600.0).is_empty());
+        assert!(clip_starts(f64::NAN, 600.0).is_empty());
+    }
+
+    #[test]
+    fn the_shift_with_the_highest_psnr_wins() {
+        let log = "[psnr@shift0 @ 0x1] PSNR y:21.0 average:21.0 min:1 max:2\n\
+                   [psnr@shift1 @ 0x2] PSNR y:inf average:inf min:inf max:inf\n\
+                   [psnr@shift2 @ 0x3] PSNR y:22.5 average:22.5 min:1 max:2\n";
+        assert_eq!(best_shift(log, 3), Some(1));
+        // A comparison that did not run is no answer.
+        assert_eq!(best_shift(log, 4), None);
+    }
+
+    #[test]
+    fn a_missing_score_is_not_a_score() {
+        assert_eq!(
+            parse_vmaf("frame=1\n[Parsed_libvmaf_6 @ 0x1] VMAF score: 97.25\n"),
+            Some(97.25)
+        );
+        assert_eq!(parse_vmaf("no such filter: 'libvmaf'"), None);
+    }
+
+    fn run_ffmpeg(args: &[&str], output: &Path) -> anyhow::Result<()> {
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(args)
+            .arg(output)
+            .status()?;
+        anyhow::ensure!(status.success(), "ffmpeg failed for {}", output.display());
+        Ok(())
+    }
+
+    fn check<'a>(source: &'a Path, encoded: &'a Path) -> PictureCheck<'a> {
+        PictureCheck {
+            source,
+            source_video_stream_index: Some(0),
+            encoded,
+            duration_secs: 40.0,
+            fps: 24.0,
+            segment_secs: 600.0,
+        }
+    }
+
+    const SCENE: &str = "testsrc2=size=640x360:rate=24:duration=40";
+
+    #[tokio::test]
+    async fn a_clip_two_frames_off_is_lined_up() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("alchemist_shift_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let source = dir.join("source.mkv");
+        let late = dir.join("late.mkv");
+        run_ffmpeg(
+            &["-f", "lavfi", "-i", SCENE, "-c:v", "libx264", "-crf", "12"],
+            &source,
+        )?;
+        let source_arg = source.to_string_lossy().into_owned();
+        run_ffmpeg(
+            &[
+                "-i",
+                &source_arg,
+                "-vf",
+                "trim=start_frame=2,setpts=N/24/TB",
+                "-c:v",
+                "libx264",
+            ],
+            &late,
+        )?;
+        let same = check(&source, &source).find_shift("ffmpeg", 10.0).await;
+        let shifted = check(&source, &late).find_shift("ffmpeg", 10.0).await;
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(same, Ok(MAX_SHIFT));
+        assert_eq!(shifted, Ok(MAX_SHIFT + 2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scores_tell_a_good_encode_from_a_bad_one() -> anyhow::Result<()> {
+        if scoring_ffmpeg().await.is_none() {
+            eprintln!("skipped: no FFmpeg with libvmaf ({SCORING_FFMPEG_ENV} can name one)");
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("alchemist_vmaf_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let (source, good, bad) = (dir.join("s.mkv"), dir.join("g.mkv"), dir.join("b.mkv"));
+        run_ffmpeg(
+            &["-f", "lavfi", "-i", SCENE, "-c:v", "libx264", "-crf", "12"],
+            &source,
+        )?;
+        let source_arg = source.to_string_lossy().into_owned();
+        let shift = "trim=start_frame=1,setpts=N/24/TB";
+        run_ffmpeg(
+            &[
+                "-i",
+                &source_arg,
+                "-vf",
+                shift,
+                "-c:v",
+                "libx264",
+                "-crf",
+                "16",
+            ],
+            &good,
+        )?;
+        run_ffmpeg(&["-i", &source_arg, "-c:v", "libx264", "-crf", "50"], &bad)?;
+        let good = check(&source, &good).run().await;
+        let bad = check(&source, &bad).run().await;
+        let missing = check(&source, &dir.join("none.mkv")).run().await;
+        std::fs::remove_dir_all(&dir)?;
+        let good = good.map_err(anyhow::Error::msg)?;
+        assert!(good.lowest() > 95.0, "{good:?}");
+        assert!(bad.map_err(anyhow::Error::msg)?.average() < 70.0);
+        assert!(missing.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn broken_audio_is_noticed() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("alchemist_audio_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let good = dir.join("good.mkv");
+        let args = ["-f", "lavfi", "-i", "sine=duration=20", "-c:a", "flac"];
+        run_ffmpeg(&args, &good)?;
+        let mut bytes = std::fs::read(&good)?;
+        let middle = bytes.len() / 2;
+        bytes[middle..middle + 4000].fill(0x5a);
+        let broken = dir.join("broken.mkv");
+        std::fs::write(&broken, bytes)?;
+        let (good, broken) = (
+            audio_problem(&good, 20.0).await,
+            audio_problem(&broken, 20.0).await,
+        );
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(good, None);
+        assert!(broken.is_some());
+        Ok(())
+    }
+}

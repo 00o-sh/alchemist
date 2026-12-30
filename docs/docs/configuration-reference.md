@@ -134,9 +134,14 @@ requires at least one day in every window.
 
 | Field | Type | Default | Description |
 |------|------|---------|-------------|
-| `enable_vmaf` | bool | `false` | Run VMAF scoring after encode |
-| `min_vmaf_score` | float | `90.0` | Minimum acceptable VMAF score |
-| `revert_on_low_quality` | bool | `true` | Revert the transcode if quality falls below the threshold |
+| `enable_vmaf` | bool | `false` | Check the picture after each encode: up to five 10-second clips, lined up with the source and scored with VMAF. Needs an FFmpeg with libvmaf (`ALCHEMIST_VMAF_FFMPEG`, else `ffmpeg-vmaf`, else `ffmpeg`) |
+| `min_vmaf_score` | float | `90.0` | Minimum average score |
+| `min_clip_vmaf_score` | float | `80.0` | Minimum score of the worst clip |
+| `revert_on_low_quality` | bool | `true` | Throw the encode away if either score is too low |
+
+With `enable_vmaf` on, the source is deleted (`delete_source`) only after a
+passing score. If the picture cannot be scored, the encode is kept and so is
+the source.
 
 ## `[system]`
 
@@ -202,6 +207,7 @@ replace_strategy = "keep"
 [quality]
 enable_vmaf = false
 min_vmaf_score = 90.0
+min_clip_vmaf_score = 80.0
 revert_on_low_quality = true
 
 [notifications]
