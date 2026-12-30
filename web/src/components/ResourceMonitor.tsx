@@ -12,6 +12,7 @@ interface SystemResources {
     cpu_count: number;
     gpu_utilization?: number;
     gpu_memory_percent?: number;
+    gpu_memory_used_mb?: number;
 }
 
 interface SystemSettings {
@@ -230,7 +231,13 @@ export default function ResourceMonitor() {
                     </div>
                     <div className="flex justify-between text-xs text-helios-slate">
                         <span>VRAM</span>
-                        <span>{stats.gpu_memory_percent?.toFixed(0) || "-"}% used</span>
+                        <span>
+                            {stats.gpu_memory_percent != null
+                                ? `${stats.gpu_memory_percent.toFixed(0)}% used`
+                                : stats.gpu_memory_used_mb != null
+                                    ? `${(stats.gpu_memory_used_mb / 1024).toFixed(1)} GB used`
+                                    : "-"}
+                        </span>
                     </div>
                 </div>
             </div>

@@ -2,6 +2,7 @@
 
 use super::{AppState, api_error_response, config_read_error_response};
 use crate::media::pipeline::{Planner as _, TranscodeDecision};
+use crate::system::gpu_stats::{GpuSampler, GpuUsage};
 use async_compression::tokio::bufread::{GzipDecoder, GzipEncoder};
 use axum::{
     body::Body,
@@ -14,8 +15,8 @@ use serde::Serialize;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{error, info};
@@ -36,6 +37,7 @@ struct SystemResources {
     cpu_count: usize,
     gpu_utilization: Option<f32>,
     gpu_memory_percent: Option<f32>,
+    gpu_memory_used_mb: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -133,9 +135,9 @@ pub(crate) async fn system_resources_handler(State(state): State<Arc<AppState>>)
         Ok(stats) => stats,
         Err(err) => return config_read_error_response("load system resource stats", &err),
     };
-    let (gpu_utilization, gpu_memory_percent) = tokio::task::spawn_blocking(query_gpu_utilization)
+    let gpu = tokio::task::spawn_blocking(query_gpu_usage)
         .await
-        .unwrap_or((None, None));
+        .unwrap_or_default();
 
     let value = match serde_json::to_value(SystemResources {
         cpu_percent,
@@ -146,8 +148,9 @@ pub(crate) async fn system_resources_handler(State(state): State<Arc<AppState>>)
         active_jobs: stats.active,
         concurrent_limit: state.agent.concurrent_jobs_limit(),
         cpu_count,
-        gpu_utilization,
-        gpu_memory_percent,
+        gpu_utilization: gpu.utilization,
+        gpu_memory_percent: gpu.memory_percent,
+        gpu_memory_used_mb: gpu.memory_used_mb,
     }) {
         Ok(value) => value,
         Err(err) => {
@@ -736,8 +739,9 @@ pub(crate) async fn validate_restore_backup_handler(
     }
 }
 
-/// Query GPU utilization using nvidia-smi (NVIDIA) or other platform-specific tools
-fn query_gpu_utilization() -> (Option<f32>, Option<f32>) {
+/// GPU usage from nvidia-smi (NVIDIA) or the kernel's DRM statistics (Intel
+/// and AMD on Linux).
+fn query_gpu_usage() -> GpuUsage {
     // Try nvidia-smi first
     if let Some(output) = run_command_with_timeout(
         "nvidia-smi",
@@ -759,10 +763,20 @@ fn query_gpu_utilization() -> (Option<f32>, Option<f32>) {
                 (Some(used), Some(total)) if total > 0.0 => Some((used / total) * 100.0),
                 _ => None,
             };
-            return (util, mem_percent);
+            return GpuUsage {
+                utilization: util,
+                memory_used_mb: mem_used.map(|used| used as u64),
+                memory_percent: mem_percent,
+            };
         }
     }
-    (None, None)
+
+    static SAMPLER: LazyLock<std::sync::Mutex<GpuSampler>> = LazyLock::new(Default::default);
+    SAMPLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .sample()
+        .unwrap_or_default()
 }
 
 fn run_command_with_timeout(
