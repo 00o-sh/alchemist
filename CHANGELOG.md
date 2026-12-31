@@ -18,6 +18,11 @@ All notable changes to this project will be documented in this file.
 - **More of a long film is compared with the source.** Films are encoded in
   10-minute parts, and the five clips of the picture check left out most parts
   of a long film. Every part now gets a clip of its own.
+- **Biggest savings first.** `[transcode] queue_order = "biggest_savings"`
+  (Settings → Transcoding) encodes the files likely to free the most space
+  before the others.
+- **"Checking" instead of "Encoding 99.9%"** while a finished encode is joined
+  and compared with its original.
 - **Early stop.** An encode that is clearly not getting small enough is
   stopped after the first segments instead of running to the end and being
   thrown away.

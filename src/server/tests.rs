@@ -362,6 +362,7 @@ fn sample_transcode_payload() -> TranscodeSettingsPayload {
         subtitle_mode: crate::config::SubtitleMode::Copy,
         stream_rules: crate::config::StreamRules::default(),
         lossless_audio: None,
+        queue_order: None,
         max_source_height: None,
     }
 }
@@ -5979,6 +5980,7 @@ async fn mcp_settings_update_merges_into_the_saved_settings()
         &token,
         "alchemist_update_transcode_settings",
         json!({ "changes": {
+            "queue_order": "biggest_savings",
             "lossless_audio": "copy",
             "stream_rules": { "keep_subtitle_languages": ["eng"] }
         } }),
@@ -5987,6 +5989,10 @@ async fn mcp_settings_update_merges_into_the_saved_settings()
     assert_eq!(result["isError"], false, "{result}");
     {
         let config = state.config.read().await;
+        assert_eq!(
+            config.transcode.queue_order,
+            crate::config::QueueOrder::BiggestSavings
+        );
         assert_eq!(
             config.transcode.lossless_audio,
             crate::config::LosslessAudioMode::Copy

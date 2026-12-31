@@ -118,6 +118,7 @@ impl ConfigWizard {
                 vmaf_min_score: None,
                 max_source_height: 0,
                 lossless_audio: crate::config::LosslessAudioMode::Opus,
+                queue_order: crate::config::QueueOrder::Added,
             },
             hardware: crate::config::HardwareConfig {
                 preferred_vendor,

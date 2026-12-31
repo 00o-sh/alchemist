@@ -211,7 +211,19 @@ export function logLevelClass(level: string): string {
     }
 }
 
-export function jobDetailEmptyState(status: string): { title: string; detail: string } {
+/** Encoded to the last frame, but not saved yet: the parts are being joined and
+ *  the result compared with the original. */
+export function isFinishing(status: string, progress: number): boolean {
+    return status === "encoding" && progress >= 99.9;
+}
+
+export function jobDetailEmptyState(status: string, progress = 0): { title: string; detail: string } {
+    if (isFinishing(status, progress)) {
+        return {
+            title: "Checking the new file",
+            detail: "Encoding is done. The parts are joined and compared with the original.",
+        };
+    }
     switch (status) {
         case "queued":
             return {

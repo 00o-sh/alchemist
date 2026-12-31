@@ -1,3 +1,4 @@
+use crate::config::QueueOrder;
 use crate::error::Result;
 use crate::explanations::{
     Explanation, decision_from_legacy, explanation_from_json, explanation_to_json,
@@ -62,13 +63,40 @@ macro_rules! interrupted_sql {
 
 /// The order in which queued jobs are encoded.
 macro_rules! queue_order_sql {
-    () => {
+    ($first:expr) => {
         concat!(
             "COALESCE(priority, 0) DESC, ",
             interrupted_sql!(),
-            " DESC, quality_retries ASC, created_at ASC, id ASC"
+            " DESC, quality_retries ASC, ",
+            $first,
+            "created_at ASC, id ASC"
         )
     };
+}
+
+/// Bytes an encode is expected to free: the file's size less what AV1 usually
+/// needs for a picture of that size and length. Rough, but the biggest savings
+/// are far bigger than its error. Files that were not analyzed come last.
+macro_rules! expected_savings_sql {
+    () => {
+        "CASE WHEN json_valid(input_metadata_json) THEN COALESCE(
+             json_extract(input_metadata_json, '$.size_bytes')
+             - json_extract(input_metadata_json, '$.duration_secs')
+               * json_extract(input_metadata_json, '$.width')
+               * json_extract(input_metadata_json, '$.height')
+               * json_extract(input_metadata_json, '$.fps')
+               * CASE WHEN json_extract(input_metadata_json, '$.width') >= 3000 THEN 0.023
+                      WHEN json_extract(input_metadata_json, '$.width') >= 1600 THEN 0.04
+                      ELSE 0.06 END / 8.0,
+             0.0) END DESC NULLS LAST, "
+    };
+}
+
+fn queue_order_sql(order: QueueOrder) -> &'static str {
+    match order {
+        QueueOrder::Added => queue_order_sql!(""),
+        QueueOrder::BiggestSavings => queue_order_sql!(expected_savings_sql!()),
+    }
 }
 
 impl Db {
@@ -200,10 +228,9 @@ impl Db {
         Ok(())
     }
 
-    pub async fn get_next_job(&self) -> Result<Option<Job>> {
-        let job = sqlx::query_as::<_, Job>(
-            concat!(
-                "SELECT id, input_path, output_path, status, NULL as decision_reason,
+    pub async fn get_next_job(&self, order: QueueOrder) -> Result<Option<Job>> {
+        let sql = format!(
+            "SELECT id, input_path, output_path, status, NULL as decision_reason,
                     COALESCE(priority, 0) as priority, COALESCE(CAST(progress AS REAL), 0.0) as progress,
                     COALESCE(attempt_count, 0) as attempt_count,
                     NULL as vmaf_score,
@@ -214,9 +241,7 @@ impl Db {
                AND archived = 0
                AND (
                     COALESCE(attempt_count, 0) = 0
-                    OR ",
-                interrupted_sql!(),
-                "
+                    OR {interrupted}
                     OR CASE
                         WHEN COALESCE(attempt_count, 0) = 1 THEN datetime(updated_at, '+5 minutes')
                         WHEN COALESCE(attempt_count, 0) = 2 THEN datetime(updated_at, '+15 minutes')
@@ -224,19 +249,20 @@ impl Db {
                         ELSE datetime(updated_at, '+360 minutes')
                     END <= datetime('now')
                )
-             ORDER BY ",
-                queue_order_sql!(),
-                " LIMIT 1"
-            ),
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+             ORDER BY {order} LIMIT 1",
+            interrupted = interrupted_sql!(),
+            order = queue_order_sql(order),
+        );
+        // Audited: every part is built only from fixed literals.
+        let job = sqlx::query_as::<_, Job>(sqlx::AssertSqlSafe(sql))
+            .fetch_optional(&self.pool)
+            .await?;
 
         Ok(job)
     }
 
     pub async fn claim_next_job(&self) -> Result<Option<Job>> {
-        self.claim_next_job_with_mode(crate::config::EngineMode::Throughput)
+        self.claim_next_job_with_mode(crate::config::EngineMode::Throughput, QueueOrder::Added)
             .await
     }
 
@@ -255,6 +281,7 @@ impl Db {
     pub async fn claim_next_job_with_mode(
         &self,
         mode: crate::config::EngineMode,
+        order: QueueOrder,
     ) -> Result<Option<Job>> {
         let active_states = "('analyzing', 'encoding', 'remuxing', 'resuming')";
         let device_exclusion = match mode {
@@ -299,7 +326,7 @@ impl Db {
                        created_at, updated_at,
                        input_metadata_json, source_device",
             interrupted = interrupted_sql!(),
-            order = queue_order_sql!(),
+            order = queue_order_sql(order),
         );
 
         // Audited: every part is built only from fixed literals.
@@ -386,19 +413,19 @@ impl Db {
 
     /// Takes the next queued file whose test clips have not run yet, in the order
     /// the files are encoded. Files that failed before are left to their turn.
-    pub async fn claim_next_precheck(&self) -> Result<Option<Job>> {
-        let job = sqlx::query_as::<_, Job>(
+    pub async fn claim_next_precheck(&self, order: QueueOrder) -> Result<Option<Job>> {
+        let sql = format!(
             "UPDATE jobs
              SET status = 'analyzing', updated_at = CURRENT_TIMESTAMP
              WHERE id = (
-                 SELECT j.id FROM jobs j
-                 WHERE j.status = 'queued' AND j.archived = 0
-                   AND j.quality_tested = 0 AND COALESCE(j.attempt_count, 0) = 0
-                   AND EXISTS (SELECT 1 FROM decisions d WHERE d.job_id = j.id)
+                 SELECT id FROM jobs
+                 WHERE status = 'queued' AND archived = 0
+                   AND quality_tested = 0 AND COALESCE(attempt_count, 0) = 0
+                   AND EXISTS (SELECT 1 FROM decisions d WHERE d.job_id = jobs.id)
                    AND NOT EXISTS (
-                       SELECT 1 FROM conversion_jobs c WHERE c.linked_job_id = j.id
+                       SELECT 1 FROM conversion_jobs c WHERE c.linked_job_id = jobs.id
                    )
-                 ORDER BY j.priority DESC, j.quality_retries ASC, j.created_at ASC, j.id ASC LIMIT 1
+                 ORDER BY {} LIMIT 1
              )
              RETURNING id, input_path, output_path, status, NULL as decision_reason,
                        COALESCE(priority, 0) as priority, COALESCE(CAST(progress AS REAL), 0.0) as progress,
@@ -406,9 +433,12 @@ impl Db {
                        NULL as vmaf_score,
                        created_at, updated_at,
                        input_metadata_json, source_device",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+            queue_order_sql(order),
+        );
+        // Audited: the order is a fixed literal.
+        let job = sqlx::query_as::<_, Job>(sqlx::AssertSqlSafe(sql))
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(job)
     }
 
@@ -1266,18 +1296,19 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    pub async fn get_queue_position(&self, job_id: i64) -> Result<Option<u32>> {
-        let position: Option<i64> = sqlx::query_scalar(concat!(
+    pub async fn get_queue_position(&self, job_id: i64, order: QueueOrder) -> Result<Option<u32>> {
+        let sql = format!(
             "SELECT position FROM (
-                 SELECT id, ROW_NUMBER() OVER (ORDER BY ",
-            queue_order_sql!(),
-            ") AS position
+                 SELECT id, ROW_NUMBER() OVER (ORDER BY {}) AS position
                  FROM jobs WHERE status = 'queued' AND archived = 0
              ) WHERE id = ?",
-        ))
-        .bind(job_id)
-        .fetch_optional(&self.pool)
-        .await?;
+            queue_order_sql(order),
+        );
+        // Audited: the order is a fixed literal.
+        let position: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(job_id)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(position.and_then(|position| u32::try_from(position).ok()))
     }
 
@@ -1977,13 +2008,13 @@ mod tests {
         }
 
         let first = db
-            .claim_next_job_with_mode(crate::config::EngineMode::Balanced)
+            .claim_next_job_with_mode(crate::config::EngineMode::Balanced, QueueOrder::Added)
             .await?
             .ok_or_else(|| std::io::Error::other("first claim failed"))?;
         let first_device = first.source_device.clone();
 
         let second = db
-            .claim_next_job_with_mode(crate::config::EngineMode::Balanced)
+            .claim_next_job_with_mode(crate::config::EngineMode::Balanced, QueueOrder::Added)
             .await?
             .ok_or_else(|| std::io::Error::other("second claim should pick the other device"))?;
         assert_ne!(
@@ -1993,7 +2024,7 @@ mod tests {
 
         // Third claim should be blocked — both devices in-flight.
         let third = db
-            .claim_next_job_with_mode(crate::config::EngineMode::Balanced)
+            .claim_next_job_with_mode(crate::config::EngineMode::Balanced, QueueOrder::Added)
             .await?;
         assert!(
             third.is_none(),
@@ -2002,7 +2033,7 @@ mod tests {
 
         // Throughput mode ignores device grouping; it can claim the remaining job.
         let fourth = db
-            .claim_next_job_with_mode(crate::config::EngineMode::Throughput)
+            .claim_next_job_with_mode(crate::config::EngineMode::Throughput, QueueOrder::Added)
             .await?;
         assert!(
             fourth.is_some(),
@@ -2078,7 +2109,7 @@ mod tests {
         .await?;
 
         let claimed = db
-            .claim_next_job_with_mode(crate::config::EngineMode::Balanced)
+            .claim_next_job_with_mode(crate::config::EngineMode::Balanced, QueueOrder::Added)
             .await?;
         assert!(
             claimed.is_some(),
@@ -2221,6 +2252,60 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn the_biggest_expected_savings_can_go_first() -> anyhow::Result<()> {
+        let db_path = std::env::temp_dir().join(format!(
+            "alchemist_savings_first_{}.db",
+            rand::random::<u64>()
+        ));
+        let db = Db::new(db_path.to_string_lossy().as_ref()).await?;
+        // Name, GB, width, height. The 1080p film is smaller than the lean 4K
+        // one, but more of it is in excess.
+        let films = [
+            ("unread.mkv", 0, 0, 0),
+            ("lean-4k.mkv", 9, 3840, 2160),
+            ("fat-1080p.mkv", 8, 1920, 1080),
+            ("remux-4k.mkv", 60, 3840, 2160),
+        ];
+        let mut ids = Vec::new();
+        for (name, gigabytes, width, height) in films {
+            let output = format!("out-{name}");
+            db.enqueue_job(Path::new(name), Path::new(&output), SystemTime::UNIX_EPOCH)
+                .await?;
+            let job = db.get_job_by_input_path(name).await?;
+            let id = job.ok_or_else(|| anyhow::anyhow!("missing job"))?.id;
+            ids.push(id);
+            if gigabytes > 0 {
+                let size = gigabytes * 1_000_000_000_i64;
+                sqlx::query("UPDATE jobs SET input_metadata_json = ? WHERE id = ?")
+                    .bind(format!(
+                        r#"{{"size_bytes":{size},"duration_secs":7200.0,"width":{width},"height":{height},"fps":24.0}}"#
+                    ))
+                    .bind(id)
+                    .execute(&db.pool)
+                    .await?;
+            }
+        }
+        let order = QueueOrder::BiggestSavings;
+        assert_eq!(db.get_queue_position(ids[2], order).await?, Some(2));
+        assert_eq!(
+            db.get_next_job(order).await?.map(|job| job.id),
+            Some(ids[3])
+        );
+        let mut claimed = Vec::new();
+        while let Some(job) = db
+            .claim_next_job_with_mode(crate::config::EngineMode::Throughput, order)
+            .await?
+        {
+            claimed.push(job.id);
+        }
+        assert_eq!(claimed, [ids[3], ids[2], ids[1], ids[0]]);
+
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
+        Ok(())
+    }
+
     /// A restart in the middle of an encode is not a failed attempt: the job is
     /// picked up again at once and before the files that wait their turn.
     #[tokio::test]
@@ -2267,8 +2352,11 @@ mod tests {
         }
         db.reset_interrupted_jobs().await?;
 
-        assert_eq!(db.get_queue_position(ids[2]).await?, Some(1));
-        let next = db.get_next_job().await?.map(|job| job.id);
+        assert_eq!(
+            db.get_queue_position(ids[2], QueueOrder::Added).await?,
+            Some(1)
+        );
+        let next = db.get_next_job(QueueOrder::Added).await?.map(|job| job.id);
         assert_eq!(next, Some(ids[2]));
         let mut claimed = Vec::new();
         while let Some(job) = db.claim_next_job().await? {

@@ -449,6 +449,9 @@ pub struct TranscodeConfig {
     /// What to do with lossless audio tracks.
     #[serde(default)]
     pub lossless_audio: LosslessAudioMode,
+    /// Which queued file is encoded next.
+    #[serde(default)]
+    pub queue_order: QueueOrder,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -513,6 +516,18 @@ pub enum LosslessAudioMode {
     Opus,
     /// Copy lossless tracks untouched.
     Copy,
+}
+
+/// The order of queued files that have the same priority.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueOrder {
+    /// The one that was added first.
+    #[default]
+    Added,
+    /// The one expected to free the most space, a rough estimate from its
+    /// size, length and resolution.
+    BiggestSavings,
 }
 
 /// Radarr/Sonarr connections. Used to learn a title's original language and
@@ -1187,6 +1202,7 @@ impl Default for Config {
                 vmaf_min_score: None,
                 max_source_height: 0,
                 lossless_audio: LosslessAudioMode::Opus,
+                queue_order: QueueOrder::Added,
             },
             hardware: HardwareConfig {
                 preferred_vendor: None,
