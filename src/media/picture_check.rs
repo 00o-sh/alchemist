@@ -14,6 +14,7 @@ use tokio::sync::OnceCell;
 
 /// Names an FFmpeg to score with, when the one that encodes has no libvmaf.
 const SCORING_FFMPEG_ENV: &str = "ALCHEMIST_VMAF_FFMPEG";
+/// Long films get more: one in each separately encoded part.
 const CLIPS: usize = 5;
 const CLIP_SECS: f64 = 10.0;
 /// A test clip is a little longer than what is scored, to line it up.
@@ -211,7 +212,9 @@ fn pick_frames(first: usize, count: usize) -> String {
     )
 }
 
-/// Where the clips start: spread evenly, each clear of the joins.
+/// Where the clips start: spread evenly, each clear of the joins. A film of
+/// more than `CLIPS` separately encoded parts gets a clip in every part that
+/// is long enough to hold one, as each part can go wrong on its own.
 fn clip_starts(duration_secs: f64, segment_secs: f64) -> Vec<f64> {
     if !duration_secs.is_finite() || duration_secs < 2.0 {
         return Vec::new();
@@ -219,6 +222,16 @@ fn clip_starts(duration_secs: f64, segment_secs: f64) -> Vec<f64> {
     // One clip per half minute, so that a short video is not scored twice over.
     let count = ((duration_secs / 30.0) as usize).clamp(1, CLIPS);
     let clip = CLIP_SECS.min(duration_secs / 2.0);
+    let shortest_part = clip + 1.0 + 2.0 * JOIN_MARGIN_SECS;
+    if segment_secs >= 2.0 * shortest_part && duration_secs > CLIPS as f64 * segment_secs {
+        let parts = (duration_secs / segment_secs).ceil() as usize;
+        return (0..parts)
+            .map(|part| part as f64 * segment_secs)
+            .map(|start| (start, segment_secs.min(duration_secs - start)))
+            .filter(|(_, length)| *length >= shortest_part)
+            .map(|(start, length)| start + (length - clip - 1.0) / 2.0)
+            .collect();
+    }
     (0..count)
         .map(|index| {
             let middle = duration_secs * (2 * index + 1) as f64 / (2 * count) as f64;
@@ -386,15 +399,34 @@ mod tests {
 
     #[test]
     fn clips_are_spread_out_and_clear_of_the_joins() {
-        let starts = clip_starts(6000.0, 600.0);
+        let starts = clip_starts(2900.0, 600.0);
         assert_eq!(starts.len(), 5);
         for start in &starts {
             let into_segment = start % 600.0;
             assert!(into_segment >= 2.0, "{start}");
             assert!(into_segment + CLIP_SECS + 1.0 <= 598.0, "{start}");
         }
-        assert!(starts.windows(2).all(|pair| pair[1] - pair[0] > 600.0));
-        assert!(starts[0] < 700.0 && starts[4] > 5300.0, "{starts:?}");
+        assert!(starts.windows(2).all(|pair| pair[1] - pair[0] > 500.0));
+        assert!(starts[0] < 350.0 && starts[4] > 2500.0, "{starts:?}");
+    }
+
+    #[test]
+    fn every_separately_encoded_part_of_a_long_film_gets_a_clip() {
+        // The last part of 100 s counts too; one of 10 s cannot hold a clip.
+        for (duration, clips) in [(7300.0, 13), (7210.0, 12), (7200.0, 12), (3001.0, 5)] {
+            let starts = clip_starts(duration, 600.0);
+            let parts: Vec<usize> = starts
+                .iter()
+                .map(|start| (start / 600.0) as usize)
+                .collect();
+            assert_eq!(parts, (0..clips).collect::<Vec<_>>(), "{duration}");
+            for (part, start) in starts.iter().enumerate() {
+                let begin = part as f64 * 600.0;
+                let end = (begin + 600.0).min(duration);
+                assert!(*start >= begin + JOIN_MARGIN_SECS, "{duration}: {start}");
+                assert!(start + CLIP_SECS + 1.0 + JOIN_MARGIN_SECS <= end, "{start}");
+            }
+        }
     }
 
     #[test]

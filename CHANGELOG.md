@@ -15,6 +15,9 @@ All notable changes to this project will be documented in this file.
   the kernel, so it needs no extra tools or container privileges, and other
   containers' GPU work is not counted.
 
+- **More of a long film is compared with the source.** Films are encoded in
+  10-minute parts, and the five clips of the picture check left out most parts
+  of a long film. Every part now gets a clip of its own.
 - **Early stop.** An encode that is clearly not getting small enough is
   stopped after the first segments instead of running to the end and being
   thrown away.

@@ -3419,7 +3419,7 @@ impl Pipeline {
 
     /// Encodes short test clips to find the first quality setting whose picture
     /// scores high enough. A file tried for the first time is tested in three
-    /// places; one that scored too low before in all five of the final check.
+    /// places; one that scored too low before in all those of the final check.
     async fn test_quality(
         &self,
         job: &Job,
@@ -3467,8 +3467,12 @@ impl Pipeline {
         if starts.is_empty() {
             return Ok(Err("the length is unknown or too short".to_string()));
         }
-        if state.retries == 0 && starts.len() == 5 {
-            starts = vec![starts[0], starts[2], starts[4]];
+        if state.retries == 0 && starts.len() >= 5 {
+            starts = vec![
+                starts[0],
+                starts[starts.len() / 2],
+                starts[starts.len() - 1],
+            ];
         }
         let hardware_info = self.hardware_state.snapshot().await;
         let mut offset = state.offset;
