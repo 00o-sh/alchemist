@@ -65,6 +65,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- The first look at a Matroska file no longer reads all of it. On a network
+  share the check for a picture that stops before the sound ran into its 30 s
+  limit, which was slow and left that check without an answer. Files are
+  probed once more after the update.
 - The first look at a file reads its last 10 seconds instead of its last two
   minutes, which took 10 to 15 s per 4K film on a network share.
 - Encodes go on while newly found files are looked at for the first time. A
