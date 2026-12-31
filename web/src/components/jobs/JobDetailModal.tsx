@@ -6,7 +6,7 @@ import { cn } from "../../lib/cn";
 import TimeDisplay from "../ui/TimeDisplay";
 import Modal from "../ui/Modal";
 import type { JobDetail, EncodeStats, ExplanationView, LogEntry, ConfirmConfig, Job, ProcessorStatus } from "./types";
-import { formatBytes, formatDuration, logLevelClass, isFinishing, isJobActive } from "./types";
+import { formatBytes, formatDuration, logLevelClass, isFinishing, isJobActive, stepText } from "./types";
 import { docsUrlForCode } from "./JobExplanations";
 
 /** Renders a small "Error code · Learn more" docs link for an explanation. */
@@ -154,6 +154,7 @@ export function JobDetailModal({
                             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 text-[13px] text-helios-slate">
                                 {getStatusBadge(job.status, job.progress)}
                                 {running && !isFinishing(job.status, job.progress) && <span className="font-mono">{job.progress.toFixed(1)}%</span>}
+                                {focusedJob.step && <span>{stepText(focusedJob.step)}</span>}
                                 <span>Job {job.id}</span>
                                 {job.priority !== 0 && <span>Priority {job.priority > 0 ? `+${job.priority}` : job.priority}</span>}
                             </div>

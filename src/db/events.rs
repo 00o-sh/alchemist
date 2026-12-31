@@ -16,6 +16,12 @@ pub enum JobEvent {
         percentage: f64,
         time: String,
     },
+    /// What the job does now, in more detail than its state. `None` when
+    /// its state says it all.
+    Step {
+        job_id: i64,
+        step: Option<super::JobStep>,
+    },
     Decision {
         job_id: i64,
         action: String,

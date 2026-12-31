@@ -1,4 +1,4 @@
-use crate::db::Job;
+use crate::db::{Job, StepName};
 use crate::error::Result;
 use crate::media::analyzer::FfmpegAnalyzer;
 use crate::media::executor::FfmpegExecutor;
@@ -1725,16 +1725,33 @@ impl Pipeline {
             let _ = tokio::fs::remove_file(temp_output_path).await;
         }
         let joined_path = join_path(&manifest_path, temp_output_path);
+        let steps = self.step_reporter(job_id);
+        steps.start(StepName::Joining);
 
-        let output = tokio::process::Command::new("ffmpeg")
-            .args(resume_concat_args(
-                &manifest_path,
-                chapters_file.as_deref(),
-                &ffmpeg_muxer_for_container(container),
-                &joined_path,
-            ))
-            .output()
-            .await?;
+        let mut command = tokio::process::Command::new("ffmpeg");
+        command.args(resume_concat_args(
+            &manifest_path,
+            chapters_file.as_deref(),
+            &ffmpeg_muxer_for_container(container),
+            &joined_path,
+        ));
+        let total_bytes = segments
+            .iter()
+            .filter_map(|segment| std::fs::metadata(&segment.temp_path).ok())
+            .map(|file| file.len())
+            .sum::<u64>();
+        let show_progress = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if let Ok(file) = tokio::fs::metadata(&joined_path).await {
+                    steps.progress(StepName::Joining, file.len(), total_bytes);
+                }
+            }
+        };
+        let output = tokio::select! {
+            output = command.output() => output?,
+            () = show_progress => unreachable!("the progress loop never ends"),
+        };
 
         if !output.status.success() {
             if joined_path != temp_output_path {
@@ -1751,7 +1768,10 @@ impl Pipeline {
         }
 
         if joined_path != temp_output_path {
-            let copied = copy_in_pieces(&joined_path, temp_output_path).await;
+            let copied = copy_in_pieces(&joined_path, temp_output_path, move |done, total| {
+                steps.progress(StepName::Copying, done, total);
+            })
+            .await;
             let _ = tokio::fs::remove_file(&joined_path).await;
             if let Err(err) = copied {
                 let message = format!("Could not copy the joined file to the library: {err}");
@@ -1958,6 +1978,8 @@ impl Pipeline {
                 percentage: 99.9,
                 time: String::new(),
             });
+        let steps = self.step_reporter(job.id);
+        steps.start(StepName::WaitingToFinish);
         slot.wait_to_finish().await;
         if self.should_stop_job(job.id).await? {
             return Err(crate::error::AlchemistError::Cancelled);
@@ -2174,7 +2196,7 @@ const COPY_PIECE_BYTES: usize = 32 * 1024 * 1024;
 /// kept a network share so busy that it answered nobody else for minutes.
 fn join_path(manifest_path: &Path, temp_output_path: &Path) -> PathBuf {
     match (manifest_path.parent(), temp_output_path.parent()) {
-        (Some(segments), Some(library)) if !segments.starts_with(library) => {
+        (Some(segments), Some(library)) if segments.parent() != Some(library) => {
             segments.join("joined.tmp")
         }
         _ => temp_output_path.to_path_buf(),
@@ -2184,7 +2206,12 @@ fn join_path(manifest_path: &Path, temp_output_path: &Path) -> PathBuf {
 /// Copies a file and waits for the disk after every piece, so that a network
 /// share never has more than one piece queued and can serve reads in between.
 /// A copy that fails is removed.
-async fn copy_in_pieces(from: &Path, to: &Path) -> std::io::Result<()> {
+/// `on_piece` gets the bytes copied so far and of the whole file.
+async fn copy_in_pieces(
+    from: &Path,
+    to: &Path,
+    on_piece: impl Fn(u64, u64) + Send + 'static,
+) -> std::io::Result<()> {
     let (from, to) = (from.to_path_buf(), to.to_path_buf());
     tokio::task::spawn_blocking(move || {
         use std::io::Read as _;
@@ -2194,6 +2221,7 @@ async fn copy_in_pieces(from: &Path, to: &Path) -> std::io::Result<()> {
             let mut target = std::fs::File::create(&to)?;
             let mut copied = 0;
             loop {
+                on_piece(copied, expected);
                 let piece = std::io::copy(
                     &mut source.by_ref().take(COPY_PIECE_BYTES as u64),
                     &mut target,
@@ -3152,6 +3180,8 @@ impl Pipeline {
                 }
 
                 // Encodes without segments have not given their encoder up yet.
+                let steps = self.step_reporter(job.id);
+                steps.start(StepName::WaitingToFinish);
                 slot.wait_to_finish().await;
                 let encode_secs = slot.encode_secs(start_time);
                 if let Err(err) = self
@@ -3319,7 +3349,11 @@ impl Pipeline {
         job: &Job,
         slot: &mut JobSlot,
     ) -> std::result::Result<bool, JobFailure> {
-        match slot.wait_for_encoder(|| self.should_stop_job(job.id)).await {
+        let steps = self.step_reporter(job.id);
+        steps.start(StepName::WaitingForEncoder);
+        let turn = slot.wait_for_encoder(|| self.should_stop_job(job.id)).await;
+        drop(steps);
+        match turn {
             Ok(EncoderTurn::Encode) => Ok(true),
             Ok(EncoderTurn::Stop) => {
                 tracing::info!("Job {} was cancelled before its encode.", job.id);
@@ -3414,6 +3448,15 @@ impl Pipeline {
         Ok(())
     }
 
+    /// Tells what a job is doing until the returned reporter is dropped.
+    fn step_reporter(&self, job_id: i64) -> crate::db::StepReporter {
+        crate::db::StepReporter::new(
+            self.db.steps.clone(),
+            self.event_channels.jobs.clone(),
+            job_id,
+        )
+    }
+
     async fn update_job_progress(&self, job_id: i64, progress: f64) {
         if let Err(e) = self.db.update_job_progress(job_id, progress).await {
             tracing::error!("Failed to update job progress: {}", e);
@@ -3484,6 +3527,7 @@ impl Pipeline {
         plan: &TranscodePlan,
         metadata: &MediaMetadata,
         output_path: &Path,
+        on_sound: impl Fn(u64, u64),
     ) -> Option<String> {
         match crate::media::analyzer::Analyzer::probe_stream_counts(output_path).await {
             Err(err) => Some(format!("could not probe the output ({err})")),
@@ -3495,6 +3539,7 @@ impl Pipeline {
                         output_path,
                         &metadata.path,
                         metadata.picture_secs(),
+                        |secs| on_sound(secs as u64, metadata.picture_secs() as u64),
                     )
                     .await
                 }
@@ -3520,6 +3565,8 @@ impl Pipeline {
         );
         tokio::fs::create_dir_all(&dir).await?;
         let sample = dir.join("quality-test.mkv");
+        let steps = self.step_reporter(job.id);
+        steps.start(StepName::TestingQuality);
         let outcome = self
             .test_quality_in(job, plan, metadata, config, state, &sample)
             .await;
@@ -3718,11 +3765,13 @@ impl Pipeline {
         &self,
         input_path: &Path,
         encoded: &Path,
+        job_id: i64,
         context: &FinalizeJobContext<'_>,
     ) -> std::result::Result<crate::media::picture_check::PictureScore, String> {
         if !picture_is_comparable(context.plan) {
             return Err("the encode changes the picture on purpose".to_string());
         }
+        let steps = self.step_reporter(job_id);
         crate::media::picture_check::PictureCheck {
             source: input_path,
             source_video_stream_index: context.metadata.video_stream_index,
@@ -3731,7 +3780,7 @@ impl Pipeline {
             fps: context.metadata.fps,
             segment_secs: resume_segment_length_secs() as f64,
         }
-        .run()
+        .run(|done, total| steps.progress(StepName::CheckingPicture, done, total))
         .await
     }
 
@@ -3812,7 +3861,7 @@ impl Pipeline {
         if !context.bypass_quality_gates && !context.plan.is_remux && config.quality.enable_vmaf {
             tracing::info!("[Job {}] Phase 2: Checking the picture...", job_id);
             match self
-                .check_picture(input_path, context.temp_output_path, &context)
+                .check_picture(input_path, context.temp_output_path, job_id, &context)
                 .await
             {
                 Ok(score) => {
@@ -3953,6 +4002,8 @@ impl Pipeline {
         tracing::info!("  Duration:    {:.2}s", encode_duration);
         tracing::info!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
+        let steps = self.step_reporter(job_id);
+        steps.start(StepName::Saving);
         if !context.plan.subtitles.sidecar_outputs().is_empty() {
             let mut promoted_sidecars: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
             for sidecar_output in context.plan.subtitles.sidecar_outputs() {
@@ -4050,8 +4101,14 @@ impl Pipeline {
             let content_check = match picture_unconfirmed {
                 Some(problem) => Some(problem),
                 None => {
-                    self.replacement_problem(context.plan, context.metadata, context.output_path)
-                        .await
+                    steps.start(StepName::CheckingSound);
+                    self.replacement_problem(
+                        context.plan,
+                        context.metadata,
+                        context.output_path,
+                        |done, total| steps.progress(StepName::CheckingSound, done, total),
+                    )
+                    .await
                 }
             };
             if let Some(problem) = content_check {
@@ -5225,11 +5282,11 @@ mod tests {
         std::fs::write(&from, &content)?;
         let to = temp_root.join("output.tmp");
         std::fs::write(&to, b"left over")?;
-        copy_in_pieces(&from, &to).await?;
+        copy_in_pieces(&from, &to, |_, _| ()).await?;
         assert!(std::fs::read(&to)? == content);
 
         let missing = temp_root.join("missing.tmp");
-        assert!(copy_in_pieces(&missing, &to).await.is_err());
+        assert!(copy_in_pieces(&missing, &to, |_, _| ()).await.is_err());
         assert!(!to.exists(), "a failed copy must not leave a file behind");
         let _ = std::fs::remove_dir_all(temp_root);
         Ok(())
@@ -5288,12 +5345,14 @@ mod tests {
         let db = Arc::new(Db::new(temp_root.join("test.db").to_string_lossy().as_ref()).await?);
         let pipeline = test_pipeline(db, false);
         assert_eq!(
-            pipeline.replacement_problem(&plan, &metadata, &whole).await,
+            pipeline
+                .replacement_problem(&plan, &metadata, &whole, |_, _| ())
+                .await,
             None
         );
         assert!(
             pipeline
-                .replacement_problem(&plan, &metadata, &cut)
+                .replacement_problem(&plan, &metadata, &cut, |_, _| ())
                 .await
                 .is_some()
         );
@@ -5318,6 +5377,7 @@ mod tests {
         std::fs::create_dir_all(&scratch)?;
         pipeline.config.write().await.files.scratch_dir =
             Some(scratch.to_string_lossy().into_owned());
+        let mut events = pipeline.event_channels.jobs.subscribe();
 
         for (label, subtitles, expected_subtitles, expected_secs, source_deletable) in [
             ("kept", SubtitleStreamPlan::CopyAllCompatible, 1, 30.0, true),
@@ -5371,6 +5431,25 @@ mod tests {
             let segments = resume_temp_dir_for(&output, job.id, scratch.to_str());
             assert!(segments.starts_with(&scratch) && segments.is_dir());
             assert!(!segments.join("joined.tmp").exists(), "{label}");
+            let mut steps = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let crate::db::JobEvent::Step { step, .. } = event {
+                    let name = step.map(|step| step.name);
+                    if steps.last() != Some(&name) {
+                        steps.push(name);
+                    }
+                }
+            }
+            assert_eq!(
+                steps,
+                [
+                    Some(StepName::WaitingToFinish),
+                    Some(StepName::Joining),
+                    Some(StepName::Copying),
+                    None
+                ],
+                "{label}"
+            );
             let actual =
                 crate::media::analyzer::Analyzer::probe_stream_counts(&temp_output).await?;
             assert_eq!(actual.video, 1, "{label}: {actual:?}");

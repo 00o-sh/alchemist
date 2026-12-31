@@ -9,6 +9,7 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use tokio::sync::OnceCell;
 
@@ -61,7 +62,8 @@ pub struct PictureCheck<'a> {
 impl PictureCheck<'_> {
     /// Scores every clip, or says why it could not. A clip that cannot be
     /// scored fails the whole check: skipping it could hide the damaged one.
-    pub async fn run(&self) -> Result<PictureScore, String> {
+    /// `on_clip` gets the number of clips scored so far and of all clips.
+    pub async fn run(&self, on_clip: impl Fn(u64, u64)) -> Result<PictureScore, String> {
         let ffmpeg = scoring_ffmpeg()
             .await
             .ok_or("no FFmpeg with the libvmaf filter was found")?;
@@ -69,8 +71,10 @@ impl PictureCheck<'_> {
         if clips.is_empty() {
             return Err("the length of the film is unknown or too short".to_string());
         }
+        let total = clips.len() as u64;
         let mut scores = Vec::with_capacity(clips.len());
         for start in clips {
+            on_clip(scores.len() as u64, total);
             let score = self
                 .score_clip(ffmpeg, start, start)
                 .await
@@ -318,8 +322,14 @@ const AUDIO_END_GAP_SECS: f64 = 30.0;
 /// The stream counts and the length can be right in a file whose sound does
 /// not decode. Sound that ends well before the film is only a problem when the
 /// sound of `source` goes on for longer.
-pub async fn audio_problem(path: &Path, source: &Path, duration_secs: f64) -> Option<String> {
-    let output = match decode_audio(path).await {
+/// `on_secs` gets the seconds decoded so far.
+pub async fn audio_problem(
+    path: &Path,
+    source: &Path,
+    duration_secs: f64,
+    on_secs: impl Fn(f64),
+) -> Option<String> {
+    let output = match decode_audio(path, on_secs).await {
         Ok(output) => output,
         Err(problem) => return Some(problem),
     };
@@ -347,7 +357,7 @@ pub async fn audio_problem(path: &Path, source: &Path, duration_secs: f64) -> Op
     if decoded_secs + gap_secs >= duration_secs {
         return None;
     }
-    let source_secs = decode_audio(source)
+    let source_secs = decode_audio(source, |_| ())
         .await
         .ok()
         .filter(|output| output.status.success())
@@ -360,7 +370,10 @@ pub async fn audio_problem(path: &Path, source: &Path, duration_secs: f64) -> Op
     ))
 }
 
-async fn decode_audio(path: &Path) -> std::result::Result<std::process::Output, String> {
+async fn decode_audio(
+    path: &Path,
+    on_secs: impl Fn(f64),
+) -> std::result::Result<std::process::Output, String> {
     let mut command = Command::new("ffmpeg");
     command
         .args(["-hide_banner", "-nostdin", "-nostats", "-v", "error"])
@@ -371,11 +384,39 @@ async fn decode_audio(path: &Path) -> std::result::Result<std::process::Output, 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    match tokio::time::timeout(COMMAND_TIMEOUT, command.output()).await {
+    match tokio::time::timeout(COMMAND_TIMEOUT, output_with_progress(command, on_secs)).await {
         Err(_) => Err("checking its audio took too long".to_string()),
         Ok(Err(err)) => Err(format!("its audio could not be checked: {err}")),
         Ok(Ok(output)) => Ok(output),
     }
+}
+
+/// Like `Command::output`, passing on how far FFmpeg says it has got.
+async fn output_with_progress(
+    mut command: Command,
+    on_secs: impl Fn(f64),
+) -> std::io::Result<std::process::Output> {
+    let mut child = command.spawn()?;
+    let mut stdout = child.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+    let mut stderr = child.stderr.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+    let mut report = Vec::new();
+    let mut errors = Vec::new();
+    let read_report = async {
+        while stdout.read_buf(&mut report).await? > 0 {
+            let latest = &report[report.len().saturating_sub(1024)..];
+            if let Some(secs) = decoded_seconds(&String::from_utf8_lossy(latest)) {
+                on_secs(secs);
+            }
+        }
+        Ok(())
+    };
+    let (_, _, status) =
+        tokio::try_join!(read_report, stderr.read_to_end(&mut errors), child.wait())?;
+    Ok(std::process::Output {
+        status,
+        stdout: report,
+        stderr: errors,
+    })
 }
 
 /// The last `out_time_us` of FFmpeg's progress report. `None` when it never
@@ -547,9 +588,9 @@ mod tests {
             &good,
         )?;
         run_ffmpeg(&["-i", &source_arg, "-c:v", "libx264", "-crf", "50"], &bad)?;
-        let good = check(&source, &good).run().await;
-        let bad = check(&source, &bad).run().await;
-        let missing = check(&source, &dir.join("none.mkv")).run().await;
+        let good = check(&source, &good).run(|_, _| ()).await;
+        let bad = check(&source, &bad).run(|_, _| ()).await;
+        let missing = check(&source, &dir.join("none.mkv")).run(|_, _| ()).await;
         std::fs::remove_dir_all(&dir)?;
         let good = good.map_err(anyhow::Error::msg)?;
         assert!(good.lowest() > 95.0, "{good:?}");
@@ -573,7 +614,7 @@ mod tests {
             &source,
         )?;
         run_ffmpeg(&["-i", &source.to_string_lossy(), "-c", "copy"], &copy)?;
-        let scores = check(&source, &copy).run().await;
+        let scores = check(&source, &copy).run(|_, _| ()).await;
         std::fs::remove_dir_all(&dir)?;
         let scores = scores.map_err(anyhow::Error::msg)?;
         assert!(scores.lowest() > 95.0, "{scores:?}");
@@ -593,8 +634,8 @@ mod tests {
         let broken = dir.join("broken.mkv");
         std::fs::write(&broken, bytes)?;
         let (good, broken) = (
-            audio_problem(&good, &good, 20.0).await,
-            audio_problem(&broken, &good, 20.0).await,
+            audio_problem(&good, &good, 20.0, |_| ()).await,
+            audio_problem(&broken, &good, 20.0, |_| ()).await,
         );
         std::fs::remove_dir_all(&dir)?;
         assert_eq!(good, None);
@@ -612,8 +653,8 @@ mod tests {
             let source = format!("sine=duration={seconds}");
             run_ffmpeg(&["-f", "lavfi", "-i", &source, "-c:a", "flac"], path)?;
         }
-        let same = audio_problem(&short, &short, 100.0).await;
-        let lost = audio_problem(&short, &full, 100.0).await;
+        let same = audio_problem(&short, &short, 100.0, |_| ()).await;
+        let lost = audio_problem(&short, &full, 100.0, |_| ()).await;
         std::fs::remove_dir_all(&dir)?;
         assert_eq!(same, None);
         assert!(lost.is_some_and(|problem| problem.contains("ends at 60 s")));

@@ -39,7 +39,7 @@ export function getStatusBadge(status: string, progress = 0) {
                 aria-hidden
                 className={cn("h-2 w-2 shrink-0 rounded-full", DOT_STYLES[status] ?? DOT_STYLES.queued)}
             />
-            {isFinishing(status, progress) ? "Checking" : statusLabel(status)}
+            {isFinishing(status, progress) ? "Finishing" : statusLabel(status)}
         </span>
     );
 }

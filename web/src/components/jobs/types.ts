@@ -27,6 +27,13 @@ export interface ExplanationPayload {
     docs_url?: string;
 }
 
+/** What a job is doing right now, in more detail than its status. */
+export interface JobStep {
+    name: string;
+    percent: number | null;
+    eta_secs: number | null;
+}
+
 export interface Job {
     id: number;
     input_path: string;
@@ -42,6 +49,7 @@ export interface Job {
     decision_explanation?: ExplanationPayload | null;
     failure_explanation?: ExplanationPayload | null;
     encoder?: string;
+    step?: JobStep | null;
 }
 
 export interface JobMetadata {
@@ -92,6 +100,7 @@ export interface LogEntry {
 
 export interface JobDetail {
     job: Job;
+    step?: JobStep | null;
     metadata: JobMetadata | null;
     encode_stats: EncodeStats | null;
     encode_attempts: EncodeAttempt[] | null;
@@ -211,6 +220,32 @@ export function logLevelClass(level: string): string {
     }
 }
 
+const STEP_LABELS: Record<string, string> = {
+    testing_quality: "Testing the quality",
+    waiting_for_encoder: "Waiting for a free encoder",
+    waiting_to_finish: "Waiting for its turn to finish",
+    joining: "Joining the parts",
+    copying: "Copying to the library",
+    checking_picture: "Checking the picture",
+    saving: "Saving",
+    checking_sound: "Checking the sound",
+};
+
+export function timeLeft(secs: number): string {
+    if (secs < 60) return `about ${secs}s left`;
+    const mins = Math.ceil(secs / 60);
+    if (mins < 90) return `about ${mins} min left`;
+    return `about ${(mins / 60).toFixed(1)} h left`;
+}
+
+/** E.g. "Copying to the library 40% · about 2 min left". */
+export function stepText(step: JobStep): string {
+    const label = STEP_LABELS[step.name] ?? step.name.replaceAll("_", " ");
+    const percent = step.percent === null ? "" : ` ${step.percent}%`;
+    const left = step.eta_secs ? ` · ${timeLeft(step.eta_secs)}` : "";
+    return `${label}${percent}${left}`;
+}
+
 /** Encoded to the last frame, but not saved yet: the parts are being joined and
  *  the result compared with the original. */
 export function isFinishing(status: string, progress: number): boolean {
@@ -220,7 +255,7 @@ export function isFinishing(status: string, progress: number): boolean {
 export function jobDetailEmptyState(status: string, progress = 0): { title: string; detail: string } {
     if (isFinishing(status, progress)) {
         return {
-            title: "Checking the new file",
+            title: "Finishing the new file",
             detail: "Encoding is done. The parts are joined and compared with the original.",
         };
     }

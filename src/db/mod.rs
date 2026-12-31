@@ -5,11 +5,13 @@ mod hardware_cache;
 mod jobs;
 mod probe_cache;
 mod stats;
+mod steps;
 mod system;
 pub use system::LOG_MAX_ROWS;
 mod types;
 
 pub use events::*;
+pub use steps::*;
 pub use types::*;
 
 use crate::error::{AlchemistError, Result};
@@ -76,6 +78,8 @@ pub struct Db {
     pub(crate) pool: SqlitePool,
     pub(crate) watch_dir_flags: std::sync::Arc<WatchDirSchemaFlags>,
     pub(crate) notification_target_flags: std::sync::Arc<NotificationTargetSchemaFlags>,
+    /// What the running jobs are doing. Not stored.
+    pub(crate) steps: JobSteps,
 }
 
 /// Whether SQLite refused a statement because another writer held the database.
@@ -202,6 +206,7 @@ impl Db {
             pool,
             watch_dir_flags: std::sync::Arc::new(watch_dir_flags),
             notification_target_flags: std::sync::Arc::new(notification_target_flags),
+            steps: JobSteps::default(),
         })
     }
 }

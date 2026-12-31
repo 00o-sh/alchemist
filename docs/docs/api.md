@@ -399,6 +399,9 @@ authenticates again.
 **Emitted Events:**
 - `status`: Job state changes.
 - `progress`: Real-time encode statistics.
+- `step`: What a job does beside encoding, such as `copying` or
+  `checking_picture`, with `percent` and `eta_secs` where they are known. `null`
+  when the step is over. Job lists and details have the same `step` field.
 - `decision`: Skip/Transcode logic results.
 - `log`: Engine and job logs.
 - `config_updated`: Configuration hot-reload notification.
