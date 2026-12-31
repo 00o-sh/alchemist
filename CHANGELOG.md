@@ -19,6 +19,10 @@ All notable changes to this project will be documented in this file.
   after the picture were all left alone as damaged. With Radarr set up, its
   runtime tells a complete film from a cut one, and only the cut one is
   skipped. Use "re-check skipped files" for those skipped before.
+- **Encodes are joined on the scratch folder.** The parts of a film were joined
+  straight on the library. On a network share those small writes could hold up
+  every other request for minutes. With `[files] scratch_dir` set, the finished
+  file is joined there and then copied over in pieces.
 - **More of a long film is compared with the source.** Films are encoded in
   10-minute parts, and the five clips of the picture check left out most parts
   of a long film. Every part now gets a clip of its own.
