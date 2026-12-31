@@ -65,6 +65,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- The first look at a file reads its last 10 seconds instead of its last two
+  minutes, which took 10 to 15 s per 4K film on a network share.
 - Encodes go on while newly found files are looked at for the first time. A
   large new library used to hold up everything until its last file was probed.
   `balanced` mode still waits, as it allows one file per disk.

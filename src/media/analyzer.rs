@@ -67,8 +67,10 @@ async fn run_ffprobe(args: &[&str], path: &Path) -> Result<std::process::Output>
 
 /// Tail windows (seconds before the container end) searched for the last
 /// video packet, in order. Healthy files answer on the first one; only damaged
-/// files pay for the wider reads.
-const TAIL_PROBE_WINDOWS_SECS: &[f64] = &[120.0, 600.0, 1800.0];
+/// files pay for the wider reads. Everything in the window is read, so a first
+/// window of two minutes cost hundreds of MB per 4K film, 10 to 15 s each over
+/// a gigabit network.
+const TAIL_PROBE_WINDOWS_SECS: &[f64] = &[10.0, 120.0, 600.0, 1800.0];
 
 #[derive(Debug, Clone, PartialEq)]
 enum TailProbe {
@@ -1524,6 +1526,33 @@ mod tests {
         // Audio carrying on to 1810.8 s: the truncated-video case.
         let gap = video_end_gap(1810.8, last_end);
         assert!((gap - 138.059).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn the_video_end_is_found_inside_and_before_the_first_window() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("alchemist_tail_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        for (video_secs, gap) in [(60, 0.0), (20, 40.0)] {
+            let path = dir.join(format!("{video_secs}.mkv"));
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!(
+                    "testsrc2=size=160x90:rate=10:duration={video_secs}"
+                ))
+                .args(["-f", "lavfi", "-i", "sine=duration=60"])
+                .args(["-c:v", "mpeg4", "-c:a", "aac"])
+                .arg(&path)
+                .status()?;
+            anyhow::ensure!(made.success());
+            let end = probe_video_end(&path, 60.0).await;
+            assert!(
+                (end.end_secs.unwrap_or_default() - f64::from(video_secs)).abs() < 0.5,
+                "{end:?}"
+            );
+            assert!((end.gap_secs.unwrap_or(-9.0) - gap).abs() < 0.5, "{end:?}");
+        }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
