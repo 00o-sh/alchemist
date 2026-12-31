@@ -931,7 +931,8 @@ pub(crate) async fn get_job_detail_handler(
     let encode_history_runs = group_encode_attempts_by_run(&encode_attempts);
 
     let queue_position = if job.status == JobState::Queued {
-        match state.db.get_queue_position(id).await {
+        let order = state.config.read().await.transcode.queue_order;
+        match state.db.get_queue_position(id, order).await {
             Ok(position) => position,
             Err(err) => {
                 return api_error_response(

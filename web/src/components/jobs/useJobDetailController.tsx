@@ -179,7 +179,7 @@ export function useJobDetailController(options: UseJobDetailControllerOptions = 
         ? focusedJob.encode_stats
         : null;
     const focusedEmptyState = focusedJob
-        ? jobDetailEmptyState(focusedJob.job.status)
+        ? jobDetailEmptyState(focusedJob.job.status, focusedJob.job.progress)
         : null;
 
     return {

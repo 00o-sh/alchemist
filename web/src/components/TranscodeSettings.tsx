@@ -28,6 +28,7 @@ interface TranscodeSettingsPayload {
         keep_forced_subtitles: boolean;
     };
     lossless_audio?: "opus" | "copy";
+    queue_order?: "added" | "biggest_savings";
 }
 
 const FIELD_CLASS =
@@ -359,6 +360,22 @@ export default function TranscodeSettings() {
                             })
                         }
                     />
+                </div>
+
+                <div className="space-y-1.5">
+                    <label htmlFor="transcode-queue-order" className="block text-sm text-helios-slate">
+                        Which file goes first
+                    </label>
+                    <select
+                        id="transcode-queue-order"
+                        value={settings.queue_order ?? "added"}
+                        onChange={(e) => setSettings({ ...settings, queue_order: e.target.value === "biggest_savings" ? "biggest_savings" : "added" })}
+                        className={FIELD_CLASS}
+                    >
+                        <option value="added">The one added first</option>
+                        <option value="biggest_savings">The one likely to free the most space</option>
+                    </select>
+                    <p className="text-[13px] text-helios-slate">Files with a higher priority still go first.</p>
                 </div>
 
                 <div className="space-y-1.5">

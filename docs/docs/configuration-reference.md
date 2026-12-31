@@ -37,6 +37,7 @@ manual update guidance instead.
 
 | Field | Type | Default | Description |
 |------|------|---------|-------------|
+| `queue_order` | string | `added` | Which queued file of the same priority goes first: `added` (oldest) or `biggest_savings` (the one likely to free the most space) |
 | `size_reduction_threshold` | float | `0.3` | Minimum predicted size reduction required before a transcode is worth doing |
 | `min_bpp_threshold` | float | `0.1` | Minimum bits-per-pixel threshold used by the planner to decide whether a file is already efficiently compressed |
 | `min_file_size_mb` | int | `50` | Skip files smaller than this size |

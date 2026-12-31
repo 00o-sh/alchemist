@@ -50,6 +50,9 @@ pub(crate) struct TranscodeSettingsPayload {
     /// Omitted: the saved value is kept.
     #[serde(default)]
     pub(crate) lossless_audio: Option<crate::config::LosslessAudioMode>,
+    /// Left as it is when omitted.
+    #[serde(default)]
+    pub(crate) queue_order: Option<crate::config::QueueOrder>,
     /// 0 for no limit. Omitted: the saved value is kept.
     #[serde(default)]
     pub(crate) max_source_height: Option<u32>,
@@ -75,6 +78,7 @@ pub(crate) async fn get_transcode_settings_handler(
         subtitle_mode: config.transcode.subtitle_mode,
         stream_rules: config.transcode.stream_rules.clone(),
         lossless_audio: Some(config.transcode.lossless_audio),
+        queue_order: Some(config.transcode.queue_order),
         max_source_height: Some(config.transcode.max_source_height),
     })
 }
@@ -105,6 +109,9 @@ pub(crate) async fn update_transcode_settings_handler(
     next_config.transcode.stream_rules = payload.stream_rules.clone();
     if let Some(lossless_audio) = payload.lossless_audio {
         next_config.transcode.lossless_audio = lossless_audio;
+    }
+    if let Some(queue_order) = payload.queue_order {
+        next_config.transcode.queue_order = queue_order;
     }
     if let Some(max_source_height) = payload.max_source_height {
         next_config.transcode.max_source_height = max_source_height;

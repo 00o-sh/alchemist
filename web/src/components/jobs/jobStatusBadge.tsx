@@ -1,4 +1,5 @@
 import { cn } from "../../lib/cn";
+import { isFinishing } from "./types";
 
 const STATUS_LABELS: Record<string, string> = {
     queued: "Queued",
@@ -31,14 +32,14 @@ export function statusLabel(status: string): string {
 }
 
 /** A static coloured dot plus the status word. No pill, no border. */
-export function getStatusBadge(status: string) {
+export function getStatusBadge(status: string, progress = 0) {
     return (
         <span className="inline-flex items-center gap-2 text-sm text-helios-ink">
             <span
                 aria-hidden
                 className={cn("h-2 w-2 shrink-0 rounded-full", DOT_STYLES[status] ?? DOT_STYLES.queued)}
             />
-            {statusLabel(status)}
+            {isFinishing(status, progress) ? "Checking" : statusLabel(status)}
         </span>
     );
 }

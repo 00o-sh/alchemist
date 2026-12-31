@@ -149,13 +149,19 @@ impl Agent {
     /// `system.min_free_space_gb` free. Fails open — a disabled guardrail, no
     /// queued job, or an undeterminable free-space value never holds.
     async fn disk_guardrail_should_hold(&self) -> bool {
-        let min_gb = self.config.read().await.system.min_free_space_gb;
+        let (min_gb, order) = {
+            let config = self.config.read().await;
+            (
+                config.system.min_free_space_gb,
+                config.transcode.queue_order,
+            )
+        };
         if min_gb == 0 {
             self.clear_disk_block();
             return false;
         }
 
-        let next = match self.db.get_next_job().await {
+        let next = match self.db.get_next_job(order).await {
             Ok(Some(job)) => job,
             Ok(None) => {
                 self.clear_disk_block();
@@ -685,7 +691,8 @@ impl Agent {
             let mut slot = JobSlot::prepare(self.stages.clone());
 
             let current_mode = *self.engine_mode.read().await;
-            match self.db.claim_next_job_with_mode(current_mode).await {
+            let order = self.config.read().await.transcode.queue_order;
+            match self.db.claim_next_job_with_mode(current_mode, order).await {
                 Ok(Some(job)) => {
                     self.idle_notified.store(false, Ordering::SeqCst);
                     let next_in_flight = self.in_flight_jobs.fetch_add(1, Ordering::SeqCst) + 1;
@@ -789,7 +796,8 @@ impl Agent {
         {
             return Ok(false);
         }
-        let Some(job) = self.db.claim_next_precheck().await? else {
+        let order = self.config.read().await.transcode.queue_order;
+        let Some(job) = self.db.claim_next_precheck(order).await? else {
             return Ok(false);
         };
         struct Guard<'a>(&'a AtomicUsize, &'a AtomicUsize);
@@ -835,9 +843,10 @@ impl Agent {
                 continue;
             }
 
+            let order = self.config.read().await.transcode.queue_order;
             match self
                 .db
-                .claim_next_job_with_mode(crate::config::EngineMode::Throughput)
+                .claim_next_job_with_mode(crate::config::EngineMode::Throughput, order)
                 .await
             {
                 Ok(Some(job)) => {
