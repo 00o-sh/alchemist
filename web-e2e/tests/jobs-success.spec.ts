@@ -332,6 +332,25 @@ test("a job says what it is doing and how long that takes", async ({ page }) => 
   await expect(page.getByText("Finishing", { exact: true })).toBeVisible();
 });
 
+test("a job that waits for an encoder does not read as being analyzed", async ({ page }) => {
+  await page.route("**/api/jobs/table**", async (route) => {
+    await fulfillJson(route, 200, [
+      {
+        ...encodingJob,
+        status: "analyzing",
+        progress: 0,
+        step: { name: "waiting_for_encoder", percent: null, eta_secs: null },
+      },
+    ]);
+  });
+  await page.goto("/jobs");
+  const row = page.locator("tbody tr").first();
+  await expect(row.getByText("Waiting", { exact: true })).toBeVisible();
+  await expect(row.getByText("Waiting for a free encoder")).toBeVisible();
+  await expect(row).not.toContainText("Analyzing");
+  await expect(row).not.toContainText("0%");
+});
+
 test("row menu conflicts surface blocked job details from the API", async ({ page }) => {
   await page.route("**/api/jobs/table**", async (route) => {
     await fulfillJson(route, 200, [cancelledJob]);

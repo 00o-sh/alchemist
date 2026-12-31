@@ -2,7 +2,7 @@ import { Inbox, MoreHorizontal } from "lucide-react";
 import { useRef } from "react";
 import type { RefObject, MutableRefObject } from "react";
 import type React from "react";
-import type { EncodeBaseline, Job, ConfirmConfig } from "./types";
+import type { EncodeBaseline, Job, JobStep, ConfirmConfig } from "./types";
 import { isFinishing, isJobActive, retryCountdown, stepText, timeLeft } from "./types";
 import { normalizeDecisionExplanation } from "./JobExplanations";
 import TimeDisplay from "../ui/TimeDisplay";
@@ -28,7 +28,7 @@ interface JobsTableProps {
     openConfirm: (config: ConfirmConfig) => void;
     handleAction: (id: number, action: "cancel" | "restart" | "delete") => Promise<void>;
     handlePriority: (job: Job, priority: number, label: string) => Promise<void>;
-    getStatusBadge: (status: string, progress?: number) => React.ReactElement;
+    getStatusBadge: (status: string, progress?: number, step?: JobStep | null) => React.ReactElement;
 }
 
 const RUNNING_STATUSES = ["encoding", "analyzing", "remuxing"];
@@ -191,6 +191,8 @@ export function JobsTable({
                     ) : (
                         jobs.map((job) => {
                             const running = RUNNING_STATUSES.includes(job.status);
+                            // Nothing is encoded yet, so 0% would say nothing.
+                            const showProgress = running && job.status !== "analyzing";
                             return (
                                 <tr
                                     key={job.id}
@@ -234,14 +236,14 @@ export function JobsTable({
                                     </td>
                                     <td className="min-w-0 px-3 py-4 align-top">
                                         <div className="flex items-center gap-2">
-                                            {getStatusBadge(job.status, job.progress)}
-                                            {running && !isFinishing(job.status, job.progress) && (
+                                            {getStatusBadge(job.status, job.progress, job.step)}
+                                            {showProgress && !isFinishing(job.status, job.progress) && (
                                                 <span className="font-mono text-[13px] text-helios-slate">
                                                     {job.progress.toFixed(0)}%
                                                 </span>
                                             )}
                                         </div>
-                                        {running && (
+                                        {showProgress && (
                                             <div
                                                 className="mt-2 h-1 w-full max-w-[12rem] overflow-hidden rounded-full bg-helios-line/30"
                                                 role="progressbar"
