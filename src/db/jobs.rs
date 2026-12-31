@@ -53,11 +53,18 @@ const ID_CHUNK: usize = 500;
 /// A queued job whose encode was cut short by a restart or by stopping the
 /// engine, with its finished parts still there. That was not a failed attempt,
 /// so it does not wait before its next one, and it goes first.
+///
+/// An encode that was stopped is recorded as cancelled. One whose server was
+/// killed left no record, so there are fewer records than attempts. That also
+/// holds for a file that crashes the server, hence the limit.
 macro_rules! interrupted_sql {
     () => {
         "(EXISTS (SELECT 1 FROM job_resume_sessions s WHERE s.job_id = jobs.id)
-          AND COALESCE((SELECT a.outcome FROM encode_attempts a WHERE a.job_id = jobs.id
-                        ORDER BY a.id DESC LIMIT 1), '') = 'cancelled')"
+          AND (COALESCE((SELECT a.outcome FROM encode_attempts a WHERE a.job_id = jobs.id
+                         ORDER BY a.id DESC LIMIT 1), '') = 'cancelled'
+               OR (COALESCE(attempt_count, 0) BETWEEN 1 AND 4
+                   AND (SELECT COUNT(*) FROM encode_attempts a WHERE a.job_id = jobs.id)
+                       < COALESCE(attempt_count, 0))))"
     };
 }
 
@@ -2316,15 +2323,28 @@ mod tests {
         ));
         let db = Db::new(db_path.to_string_lossy().as_ref()).await?;
         let mut ids = Vec::new();
-        for name in ["waiting.mkv", "failed.mkv", "interrupted.mkv"] {
+        for name in [
+            "waiting.mkv",
+            "failed.mkv",
+            "interrupted.mkv",
+            "killed.mkv",
+            "crashes-the-server.mkv",
+        ] {
             let output = format!("out-{name}");
             db.enqueue_job(Path::new(name), Path::new(&output), SystemTime::UNIX_EPOCH)
                 .await?;
             let job = db.get_job_by_input_path(name).await?;
             ids.push(job.ok_or_else(|| anyhow::anyhow!("missing job"))?.id);
         }
-        for (id, outcome) in [(ids[1], "failed"), (ids[2], "cancelled")] {
-            db.increment_attempt_count(id).await?;
+        for (id, attempts, outcome) in [
+            (ids[1], 1, "failed"),
+            (ids[2], 1, "cancelled"),
+            (ids[3], 1, ""),
+            (ids[4], 5, ""),
+        ] {
+            for _ in 0..attempts {
+                db.increment_attempt_count(id).await?;
+            }
             db.update_job_status(id, JobState::Encoding).await?;
             db.upsert_resume_session(&UpsertJobResumeSessionInput {
                 job_id: id,
@@ -2337,6 +2357,9 @@ mod tests {
                 status: "active".to_string(),
             })
             .await?;
+            if outcome.is_empty() {
+                continue;
+            }
             db.insert_encode_attempt(crate::db::EncodeAttemptInput {
                 job_id: id,
                 attempt_number: 1,
@@ -2362,8 +2385,8 @@ mod tests {
         while let Some(job) = db.claim_next_job().await? {
             claimed.push(job.id);
         }
-        // The failed one still waits its five minutes.
-        assert_eq!(claimed, [ids[2], ids[0]]);
+        // The failed one still waits, and so does the one that keeps crashing.
+        assert_eq!(claimed, [ids[2], ids[3], ids[0]]);
 
         drop(db);
         let _ = std::fs::remove_file(db_path);
