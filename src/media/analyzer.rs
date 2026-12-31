@@ -29,7 +29,9 @@ const FFPROBE_ANALYZE_ARGS: &[&str] = &[
 //     metadata carries `video_end_secs` (P2-72).
 // v5: metadata carries `video_stream_index`, the video stream the encode maps
 //     (P2-57). Older entries would decode without it.
-const ANALYZER_REPORT_CACHE_SCHEMA: &str = "analysis_report_v5";
+// v6: the audio tail probe no longer times out on large Matroska files, whose
+//     v5 entries hold an unknown gap.
+const ANALYZER_REPORT_CACHE_SCHEMA: &str = "analysis_report_v6";
 static FFPROBE_VERSION_MARKER: OnceCell<String> = OnceCell::const_new();
 
 async fn run_ffprobe(args: &[&str], path: &Path) -> Result<std::process::Output> {
@@ -81,9 +83,17 @@ enum TailProbe {
     Empty,
 }
 
-/// Parse `ffprobe -show_entries packet=pts_time,dts_time,duration_time:format=start_time`
-/// JSON. Returns `None` when the output is unusable.
-fn parse_tail_probe(json: &[u8]) -> Option<TailProbe> {
+/// What a tail probe looks for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TailStreams {
+    /// The video streams, without cover art.
+    Video,
+    Audio,
+}
+
+/// Parse the JSON of [`tail_probe_args`]. Returns `None` when the output is
+/// unusable.
+fn parse_tail_probe(json: &[u8], streams: TailStreams) -> Option<TailProbe> {
     #[derive(Deserialize)]
     struct Probe {
         #[serde(default)]
@@ -93,6 +103,8 @@ fn parse_tail_probe(json: &[u8]) -> Option<TailProbe> {
     }
     #[derive(Deserialize)]
     struct Packet {
+        #[serde(default)]
+        codec_type: String,
         pts_time: Option<String>,
         dts_time: Option<String>,
         duration_time: Option<String>,
@@ -110,6 +122,7 @@ fn parse_tail_probe(json: &[u8]) -> Option<TailProbe> {
     let last_end = probe
         .packets
         .iter()
+        .filter(|packet| streams == TailStreams::Video || packet.codec_type == "audio")
         .filter_map(|packet| {
             let ts = packet
                 .pts_time
@@ -169,31 +182,38 @@ fn video_end_from_probes(video_end: f64, start_time: f64, audio: Option<TailProb
     }
 }
 
-/// Reads the packets of `streams` (an ffprobe stream specifier) from
-/// `from_secs` on the container timeline to the end of the file.
+/// ffprobe arguments that list the packets from `from_secs` to the end.
+///
+/// The audio probe reads every stream and keeps the audio afterwards.
+/// Matroska files index their video only, so with the audio alone selected
+/// ffprobe has nothing to seek by and reads the file from the start.
+fn tail_probe_args(streams: TailStreams, from_secs: f64) -> Vec<String> {
+    let mut args = vec!["-v".to_string(), "error".to_string()];
+    if streams == TailStreams::Video {
+        args.extend(["-select_streams".to_string(), "V".to_string()]);
+    }
+    args.extend([
+        "-read_intervals".to_string(),
+        format!("{from_secs:.3}%"),
+        "-print_format".to_string(),
+        "json".to_string(),
+        "-show_entries".to_string(),
+        "packet=codec_type,pts_time,dts_time,duration_time:format=start_time".to_string(),
+    ]);
+    args
+}
+
+/// Reads the packets of `streams` from `from_secs` (container timeline) to
+/// the end of the file.
 async fn tail_probe_window(
     path: &Path,
-    streams: &str,
+    streams: TailStreams,
     from_secs: f64,
 ) -> Result<Option<TailProbe>> {
-    let interval = format!("{from_secs:.3}%");
-    let output = run_ffprobe(
-        &[
-            "-v",
-            "error",
-            "-select_streams",
-            streams,
-            "-read_intervals",
-            &interval,
-            "-print_format",
-            "json",
-            "-show_entries",
-            "packet=pts_time,dts_time,duration_time:format=start_time",
-        ],
-        path,
-    )
-    .await?;
-    Ok(parse_tail_probe(&output.stdout))
+    let args = tail_probe_args(streams, from_secs);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_ffprobe(&args, path).await?;
+    Ok(parse_tail_probe(&output.stdout, streams))
 }
 
 /// Measure where the video stream ends and how far the audio runs past it.
@@ -211,7 +231,7 @@ async fn probe_video_end(path: &Path, container_duration: f64) -> VideoEnd {
     let mut last_video = None;
     for &window in TAIL_PROBE_WINDOWS_SECS {
         let from = (container_duration - window).max(0.0);
-        match tail_probe_window(path, "V", from).await {
+        match tail_probe_window(path, TailStreams::Video, from).await {
             Ok(Some(TailProbe::Found {
                 last_end,
                 start_time,
@@ -246,7 +266,7 @@ async fn probe_video_end(path: &Path, container_duration: f64) -> VideoEnd {
         );
         return VideoEnd::default();
     };
-    let audio = match tail_probe_window(path, "a", video_end).await {
+    let audio = match tail_probe_window(path, TailStreams::Audio, video_end).await {
         Ok(Some(probe)) => Some(probe),
         Ok(None) | Err(_) => {
             tracing::warn!(
@@ -1513,7 +1533,7 @@ mod tests {
             {"pts_time":"1672.700","dts_time":"1672.6","duration_time":"0.041"},
             {"pts_time":"1672.6","dts_time":"1672.5","duration_time":"0.041"}],
             "format":{"start_time":"0.000000"}}"#;
-        let parsed = parse_tail_probe(json);
+        let parsed = parse_tail_probe(json, TailStreams::Video);
         let Some(TailProbe::Found {
             last_end,
             start_time,
@@ -1558,13 +1578,44 @@ mod tests {
     #[test]
     fn tail_probe_empty_window_is_empty() {
         let json = br#"{"packets":[],"format":{"start_time":"0.0"}}"#;
-        assert_eq!(parse_tail_probe(json), Some(TailProbe::Empty));
-        assert_eq!(parse_tail_probe(b"{}"), Some(TailProbe::Empty));
+        assert_eq!(
+            parse_tail_probe(json, TailStreams::Video),
+            Some(TailProbe::Empty)
+        );
+        assert_eq!(
+            parse_tail_probe(b"{}", TailStreams::Video),
+            Some(TailProbe::Empty)
+        );
+    }
+
+    #[test]
+    fn the_audio_probe_keeps_the_video_to_seek_by() {
+        // Matroska indexes the video only: selecting the audio alone made
+        // ffprobe read whole files.
+        assert!(
+            !tail_probe_args(TailStreams::Audio, 90.0).contains(&"-select_streams".to_string())
+        );
+        let json = br#"{"packets":[
+            {"codec_type":"video","pts_time":"99.0"},
+            {"codec_type":"audio","pts_time":"60.0"},
+            {"codec_type":"subtitle","pts_time":"4294967.0"}]}"#;
+        assert_eq!(
+            parse_tail_probe(json, TailStreams::Audio),
+            Some(TailProbe::Found {
+                last_end: 60.0,
+                start_time: 0.0,
+            })
+        );
+        let video_only = br#"{"packets":[{"codec_type":"video","pts_time":"99.0"}]}"#;
+        assert_eq!(
+            parse_tail_probe(video_only, TailStreams::Audio),
+            Some(TailProbe::Empty)
+        );
     }
 
     #[test]
     fn tail_probe_garbage_is_unknown() {
-        assert_eq!(parse_tail_probe(b"not json"), None);
+        assert_eq!(parse_tail_probe(b"not json", TailStreams::Video), None);
     }
 
     #[test]
@@ -1574,7 +1625,7 @@ mod tests {
         let Some(TailProbe::Found {
             last_end,
             start_time,
-        }) = parse_tail_probe(json)
+        }) = parse_tail_probe(json, TailStreams::Video)
         else {
             panic!("expected Found");
         };
