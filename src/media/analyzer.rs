@@ -21,7 +21,7 @@ const FFPROBE_ANALYZE_ARGS: &[&str] = &[
     "-print_format",
     "json",
     "-show_entries",
-    "format=duration,size,bit_rate,format_name,format_long_name:stream=codec_type,codec_name,profile,pix_fmt,width,height,coded_width,coded_height,bit_rate,bits_per_raw_sample,channel_layout,channels,avg_frame_rate,r_frame_rate,nb_frames,duration,disposition,color_primaries,color_transfer,color_space,color_range,field_order:stream_side_data=side_data_type:stream_tags=language,title:chapter=id",
+    "format=duration,size,bit_rate,format_name,format_long_name:stream=codec_type,codec_name,profile,pix_fmt,width,height,coded_width,coded_height,bit_rate,bits_per_raw_sample,channel_layout,channels,avg_frame_rate,r_frame_rate,nb_frames,duration,color_primaries,color_transfer,color_space,color_range,field_order:stream_disposition=default,forced,attached_pic:stream_side_data=side_data_type:stream_tags=language,title:chapter=id",
 ];
 // v2: streams carry `profile` (needed to tell DTS-HD MA from DTS core).
 // v3: metadata carries `video_end_gap_secs` (tail probe).
@@ -31,7 +31,9 @@ const FFPROBE_ANALYZE_ARGS: &[&str] = &[
 //     (P2-57). Older entries would decode without it.
 // v6: the audio tail probe no longer times out on large Matroska files, whose
 //     v5 entries hold an unknown gap.
-const ANALYZER_REPORT_CACHE_SCHEMA: &str = "analysis_report_v6";
+// v7: the dispositions are read. Without them, a poster larger than the film
+//     was taken for the film, and no track counted as default or forced.
+const ANALYZER_REPORT_CACHE_SCHEMA: &str = "analysis_report_v7";
 static FFPROBE_VERSION_MARKER: OnceCell<String> = OnceCell::const_new();
 
 async fn run_ffprobe(args: &[&str], path: &Path) -> Result<std::process::Output> {
@@ -781,7 +783,7 @@ impl Analyzer {
                 "-print_format",
                 "json",
                 "-show_entries",
-                "format=duration,size,bit_rate,format_name,format_long_name:stream=codec_type,codec_name,pix_fmt,width,height,coded_width,coded_height,bit_rate,bits_per_raw_sample,channel_layout,channels,avg_frame_rate,r_frame_rate,nb_frames,duration,disposition,color_primaries,color_transfer,color_space,color_range,field_order:stream_side_data=side_data_type:stream_tags=language,title:chapter=id",
+                "format=duration,size,bit_rate,format_name,format_long_name:stream=codec_type,codec_name,pix_fmt,width,height,coded_width,coded_height,bit_rate,bits_per_raw_sample,channel_layout,channels,avg_frame_rate,r_frame_rate,nb_frames,duration,color_primaries,color_transfer,color_space,color_range,field_order:stream_disposition=default,forced,attached_pic:stream_side_data=side_data_type:stream_tags=language,title:chapter=id",
             ],
             path,
         )
@@ -2250,6 +2252,54 @@ mod tests {
         assert_eq!(probe_size_or_fs_size("1000000", Some(999)), 1_000_000);
         assert_eq!(probe_size_or_fs_size("N/A", Some(12345)), 12345);
         assert_eq!(probe_size_or_fs_size("", None), 0);
+    }
+
+    /// The stream list has to come from ffprobe itself: it left out the
+    /// dispositions, and a poster larger than the film was taken for it.
+    #[tokio::test]
+    async fn a_poster_larger_than_the_film_is_not_the_film() -> anyhow::Result<()> {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return Ok(());
+        }
+        let file = std::env::temp_dir().join(format!("poster_{}.mp4", rand::random::<u64>()));
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=24:duration=2",
+            ])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:size=400x600:rate=1:duration=1",
+            ])
+            .args(["-map", "0:v", "-map", "1:v"])
+            .args(["-c:v:0", "libx264", "-c:v:1", "mjpeg"])
+            .args(["-disposition:v:0", "default"])
+            .args(["-disposition:v:1", "attached_pic"])
+            .arg(&file)
+            .status()?;
+        assert!(status.success());
+        let metadata = FfmpegAnalyzer.analyze(&file).await?.metadata;
+        assert_eq!(metadata.codec_name, "h264");
+        assert_eq!(metadata.video_stream_index, Some(0));
+
+        let streams = Analyzer::probe_async(&file).await?.streams;
+        let posters = streams
+            .iter()
+            .filter_map(|stream| stream.disposition.as_ref())
+            .filter(|disposition| disposition.attached_pic == Some(1))
+            .count();
+        assert_eq!(posters, 1);
+        let _ = std::fs::remove_file(file);
+        Ok(())
     }
 
     #[test]
