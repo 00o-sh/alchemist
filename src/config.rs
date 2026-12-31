@@ -530,8 +530,9 @@ pub enum QueueOrder {
     BiggestSavings,
 }
 
-/// Radarr/Sonarr connections. Used to learn a title's original language and
-/// to tell them to rescan a folder after Alchemist replaces a file.
+/// Radarr/Sonarr connections. Used to learn a title's original language, to
+/// tell a complete film from a cut one by its runtime (Radarr), and to tell
+/// them to rescan a folder after Alchemist replaces a file.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct IntegrationsConfig {
     #[serde(default)]

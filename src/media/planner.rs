@@ -1,9 +1,9 @@
 use crate::config::{AudioMode, Config, HdrMode, OutputCodec, QualityProfile, SubtitleMode};
 use crate::error::Result;
 use crate::media::pipeline::{
-    AudioCodec, AudioStreamPlan, Encoder, FallbackKind, FilterStep, MediaAnalysis, PlannedFallback,
-    Planner, RateControl, SidecarOutputPlan, SubtitleStreamMetadata, SubtitleStreamPlan,
-    TranscodeDecision, TranscodePlan,
+    AudioCodec, AudioStreamPlan, Encoder, FallbackKind, FilterStep, MediaAnalysis, MediaMetadata,
+    PlannedFallback, Planner, RateControl, SidecarOutputPlan, SubtitleStreamMetadata,
+    SubtitleStreamPlan, TranscodeDecision, TranscodePlan,
 };
 use crate::system::hardware::{HardwareBackend, HardwareInfo, Vendor};
 use std::collections::{HashMap, HashSet};
@@ -74,7 +74,16 @@ impl Planner for BasicPlanner {
             .unwrap_or(self.config.transcode.hdr_mode);
         let audio_mode = profile.map(|profile| audio_mode_from_profile(&profile.audio_mode));
         let crf_override = profile.and_then(|profile| profile.crf_override);
-        let decision = should_transcode(analysis, &self.config, requested_codec, &container);
+        let metadata = &analysis.metadata;
+        let runtime_secs = if ends_before_the_audio(metadata) {
+            crate::integrations::film_runtime_secs(&self.config.integrations, &metadata.path).await
+        } else {
+            None
+        };
+        let decision = match video_ends_early(metadata, runtime_secs) {
+            Some(reason) => TranscodeDecision::Skip { reason },
+            None => should_transcode(analysis, &self.config, requested_codec, &container),
+        };
 
         if let TranscodeDecision::Skip { reason } = &decision {
             return Ok(skip_plan(
@@ -253,10 +262,40 @@ impl Planner for BasicPlanner {
 }
 
 /// A video stream ending more than this long before the audio is treated as
-/// truncated/damaged, and the file is skipped. (Resume segments are planned
+/// truncated/damaged, and the file is skipped, unless Radarr's runtime shows
+/// that the film is complete. (Resume segments are planned
 /// up to the last video frame either way, so none of them is left without
 /// video for a hardware encoder to crash on.)
 pub const MAX_VIDEO_END_GAP_SECS: f64 = 2.0;
+
+/// The part of a film's runtime its picture has to last to be complete.
+/// Runtimes are whole minutes and differ a little between releases.
+const COMPLETE_PICTURE_SHARE: f64 = 0.97;
+
+pub(crate) fn ends_before_the_audio(metadata: &MediaMetadata) -> bool {
+    metadata
+        .video_end_gap_secs
+        .is_some_and(|gap| gap > MAX_VIDEO_END_GAP_SECS)
+}
+
+/// Why a file whose video ends before its audio is skipped, if it is. Sound
+/// often goes on after a complete picture, above all that of a dub, so a
+/// picture as long as the film is fine.
+fn video_ends_early(metadata: &MediaMetadata, runtime_secs: Option<f64>) -> Option<String> {
+    if !ends_before_the_audio(metadata) {
+        return None;
+    }
+    let gap = metadata.video_end_gap_secs.unwrap_or_default();
+    match (metadata.video_end_secs, runtime_secs) {
+        (Some(end), Some(runtime)) if end >= runtime * COMPLETE_PICTURE_SHARE => None,
+        (Some(end), Some(runtime)) => Some(format!(
+            "video_ends_early|gap_secs={gap:.1},video_mins={:.0},runtime_mins={:.0}",
+            end / 60.0,
+            runtime / 60.0
+        )),
+        _ => Some(format!("video_ends_early|gap_secs={gap:.1}")),
+    }
+}
 
 fn skip_plan(
     reason: String,
@@ -312,14 +351,6 @@ fn should_transcode(
     let metadata = &analysis.metadata;
     let target_codec_str = target_codec.as_str();
     let input_container = primary_container(&metadata.container);
-
-    if let Some(gap) = metadata.video_end_gap_secs
-        && gap > MAX_VIDEO_END_GAP_SECS
-    {
-        return TranscodeDecision::Skip {
-            reason: format!("video_ends_early|gap_secs={gap:.1}"),
-        };
-    }
 
     let max_height = config.transcode.max_source_height;
     if max_height > 0 && metadata.height > max_height {
@@ -2034,27 +2065,96 @@ mod tests {
     }
 
     #[test]
-    fn video_ending_early_is_skipped() {
-        let mut source = analysis();
-        source.metadata.video_end_gap_secs = Some(138.0);
-        let decision = should_transcode(&source, &config(), OutputCodec::Av1, "mkv");
-        let TranscodeDecision::Skip { reason } = decision else {
-            panic!("expected skip decision");
-        };
-        let explanation = crate::explanations::decision_from_legacy("skip", &reason);
-        assert_eq!(explanation.code, "video_ends_early");
+    fn a_picture_shorter_than_the_film_is_skipped() {
+        let mut metadata = analysis().metadata;
+        metadata.video_end_gap_secs = Some(138.0);
+        // No runtime known, then 69 of 174 minutes.
+        for (end, runtime) in [
+            (Some(6000.0), None),
+            (None, Some(6000.0)),
+            (Some(69.0 * 60.0), Some(174.0 * 60.0)),
+        ] {
+            metadata.video_end_secs = end;
+            let reason = video_ends_early(&metadata, runtime)
+                .unwrap_or_else(|| panic!("{end:?} of {runtime:?} should be skipped"));
+            let explanation = crate::explanations::decision_from_legacy("skip", &reason);
+            assert_eq!(explanation.code, "video_ends_early");
+        }
+    }
+
+    #[test]
+    fn a_picture_as_long_as_the_film_is_not_skipped() {
+        let mut metadata = analysis().metadata;
+        // Extra sound at the end, for example of a dub: seconds of it, the
+        // length of the picture and the runtime in minutes.
+        for (gap, picture_mins, runtime_mins) in [
+            (218.0, 101.4, 101.0),
+            (160.0, 103.3, 103.0),
+            (119.0, 88.9, 91.0),
+        ] {
+            metadata.video_end_gap_secs = Some(gap);
+            metadata.video_end_secs = Some(picture_mins * 60.0);
+            assert_eq!(
+                video_ends_early(&metadata, Some(runtime_mins * 60.0)),
+                None,
+                "{picture_mins} of {runtime_mins} min"
+            );
+        }
     }
 
     #[test]
     fn small_or_unknown_video_end_gap_is_not_skipped() {
         for gap in [None, Some(0.0), Some(MAX_VIDEO_END_GAP_SECS)] {
-            let mut source = analysis();
-            source.metadata.video_end_gap_secs = gap;
-            let decision = should_transcode(&source, &config(), OutputCodec::Av1, "mkv");
-            if let TranscodeDecision::Skip { reason } = decision {
-                assert!(!reason.starts_with("video_ends_early"), "gap {gap:?}");
-            }
+            let mut metadata = analysis().metadata;
+            metadata.video_end_gap_secs = gap;
+            assert_eq!(video_ends_early(&metadata, None), None, "gap {gap:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn radarr_tells_a_complete_film_from_a_cut_one() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let movies = serde_json::json!([
+            {"id": 1, "path": "/films/Whole (2023)", "runtime": 103},
+            {"id": 2, "path": "/films/Cut (1965)", "runtime": 174},
+            {"id": 3, "path": "/films/Unknown (2026)", "runtime": 0},
+        ]);
+        let app = axum::Router::new().route(
+            "/api/v3/movie",
+            axum::routing::get(move || std::future::ready(axum::Json(movies.clone()))),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut config = config();
+        config.integrations.radarr = Some(crate::config::ArrConnection {
+            url,
+            api_key: "key".to_string(),
+            remote_root: None,
+            local_root: None,
+        });
+        let planner = BasicPlanner::new(std::sync::Arc::new(config), None);
+        for (folder, skipped) in [
+            ("Whole (2023)", false),
+            ("Cut (1965)", true),
+            ("Unknown (2026)", true),
+            ("Not in Radarr (1999)", true),
+        ] {
+            let mut source = analysis();
+            source.metadata.path = format!("/films/{folder}/film.mkv").into();
+            source.metadata.video_end_gap_secs = Some(160.0);
+            source.metadata.video_end_secs = Some(103.3 * 60.0);
+            let plan = planner
+                .plan(&source, Path::new("/films/out.mkv"), None)
+                .await?;
+            let early = matches!(
+                &plan.decision,
+                TranscodeDecision::Skip { reason } if reason.starts_with("video_ends_early|")
+            );
+            assert_eq!(early, skipped, "{folder}: {:?}", plan.decision);
+        }
+        server.abort();
+        Ok(())
     }
 
     #[test]

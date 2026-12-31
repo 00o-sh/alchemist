@@ -65,6 +65,16 @@ pub struct MediaMetadata {
     pub video_stream_index: Option<usize>,
 }
 
+impl MediaMetadata {
+    /// How long the picture lasts: up to the last video frame when that was
+    /// measured, as other tracks can make the file longer than its picture.
+    pub fn picture_secs(&self) -> f64 {
+        self.video_end_secs
+            .filter(|end| end.is_finite() && *end > 0.0 && *end < self.duration_secs)
+            .unwrap_or(self.duration_secs)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SubtitleStreamMetadata {
     pub stream_index: usize,
@@ -1129,8 +1139,16 @@ fn output_replaces_source_problem(
             return Some("its duration could not be read".to_string());
         };
         let allowance = 1.0 + metadata.duration_secs * 0.001;
-        let difference = (output_duration - metadata.duration_secs).abs();
-        if difference > allowance {
+        // Sound that goes on after the picture may belong to a track that is
+        // not kept.
+        let shortest = if crate::media::planner::ends_before_the_audio(metadata) {
+            metadata.picture_secs()
+        } else {
+            metadata.duration_secs
+        };
+        if output_duration < shortest - allowance
+            || output_duration > metadata.duration_secs + allowance
+        {
             return Some(format!(
                 "it is {output_duration:.1} s long, the source is {:.1} s",
                 metadata.duration_secs
@@ -2278,11 +2296,7 @@ fn resume_segment_bounds(total_duration_secs: f64, segment_length_secs: f64) -> 
 /// measured video end, the container duration is used as before.
 fn resume_plan_bounds(metadata: &MediaMetadata, segment_length_secs: f64) -> Vec<(f64, f64)> {
     let total_duration_secs = metadata.duration_secs;
-    let video_end_secs = metadata
-        .video_end_secs
-        .filter(|end| end.is_finite() && *end > 0.0 && *end < total_duration_secs)
-        .unwrap_or(total_duration_secs);
-    let mut bounds = resume_segment_bounds(video_end_secs, segment_length_secs);
+    let mut bounds = resume_segment_bounds(metadata.picture_secs(), segment_length_secs);
     if let Some((start, length)) = bounds.last_mut() {
         *length = total_duration_secs - *start;
     }
@@ -3409,7 +3423,7 @@ impl Pipeline {
                     crate::media::picture_check::audio_problem(
                         output_path,
                         &metadata.path,
-                        metadata.duration_secs,
+                        metadata.picture_secs(),
                     )
                     .await
                 }
@@ -3459,7 +3473,7 @@ impl Pipeline {
             source: input,
             source_video_stream_index: metadata.video_stream_index,
             encoded: sample,
-            duration_secs: metadata.duration_secs,
+            duration_secs: metadata.picture_secs(),
             fps: metadata.fps,
             segment_secs: resume_segment_length_secs() as f64,
         };
@@ -3524,7 +3538,7 @@ impl Pipeline {
                 }
                 clips.push((
                     crate::media::picture_check::TEST_CLIP_SECS
-                        .min((metadata.duration_secs - start).max(0.0)),
+                        .min((metadata.picture_secs() - start).max(0.0)),
                     tokio::fs::metadata(sample).await?.len(),
                 ));
                 match check.score_test_clip(*start).await {
@@ -3642,7 +3656,7 @@ impl Pipeline {
             source: input_path,
             source_video_stream_index: context.metadata.video_stream_index,
             encoded,
-            duration_secs: context.metadata.duration_secs,
+            duration_secs: context.metadata.picture_secs(),
             fps: context.metadata.fps,
             segment_secs: resume_segment_length_secs() as f64,
         }
@@ -5102,6 +5116,72 @@ mod tests {
         assert_eq!(
             crate::explanations::decision_from_legacy("skip", reason).code,
             "video_ends_early"
+        );
+        let _ = std::fs::remove_dir_all(temp_root);
+        Ok(())
+    }
+
+    /// A film whose Italian sound goes on after the picture, of which only the
+    /// English sound is kept: the copy is shorter than the source's container
+    /// and still replaces it.
+    #[tokio::test]
+    async fn a_film_with_extra_sound_can_be_replaced() -> anyhow::Result<()> {
+        if !ffmpeg_ready() {
+            return Ok(());
+        }
+        let temp_root =
+            std::env::temp_dir().join(format!("alchemist_extra_sound_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&temp_root)?;
+        let input = temp_root.join("film.mkv");
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=24:duration=20",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=frequency=300:duration=60"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=500:duration=20"])
+            .args(["-map", "0:v", "-map", "1:a", "-map", "2:a"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"])
+            .args(["-metadata:s:a:0", "language=ita"])
+            .args(["-metadata:s:a:1", "language=eng"])
+            .arg(&input)
+            .status()?;
+        assert!(status.success());
+        let metadata = FfmpegAnalyzer.analyze(&input).await?.metadata;
+        assert!((metadata.duration_secs - 60.0).abs() < 0.5, "{metadata:?}");
+        assert!((metadata.picture_secs() - 20.0).abs() < 0.5, "{metadata:?}");
+
+        let copy = |name: &str, args: &[&str]| -> anyhow::Result<PathBuf> {
+            let output = temp_root.join(name);
+            let status = Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+                .arg(&input)
+                .args(["-map", "0:v", "-map", "0:a:1", "-c", "copy"])
+                .args(args)
+                .arg(&output)
+                .status()?;
+            assert!(status.success());
+            Ok(output)
+        };
+        let whole = copy("whole.mkv", &[])?;
+        let cut = copy("cut.mkv", &["-t", "10"])?;
+        let (mut plan, _) = replace_check_fixture();
+        plan.audio_stream_indices = Some(vec![1]);
+        plan.subtitles = SubtitleStreamPlan::Drop;
+        let db = Arc::new(Db::new(temp_root.join("test.db").to_string_lossy().as_ref()).await?);
+        let pipeline = test_pipeline(db, false);
+        assert_eq!(
+            pipeline.replacement_problem(&plan, &metadata, &whole).await,
+            None
+        );
+        assert!(
+            pipeline
+                .replacement_problem(&plan, &metadata, &cut)
+                .await
+                .is_some()
         );
         let _ = std::fs::remove_dir_all(temp_root);
         Ok(())

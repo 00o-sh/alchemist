@@ -359,13 +359,22 @@ pub fn decision_from_legacy(action: &str, legacy_reason: &str) -> Explanation {
         ),
         "video_ends_early" => {
             let gap = measured_f64(&measured, "gap_secs").unwrap_or_default();
+            let detail = match (
+                measured_f64(&measured, "video_mins"),
+                measured_f64(&measured, "runtime_mins"),
+            ) {
+                (Some(video), Some(runtime)) => format!(
+                    "The video lasts {video:.0} min, but the film runs {runtime:.0} min according to Radarr, and the audio goes on for {gap:.0} s after it. The file looks cut off; skipped to keep the original safe."
+                ),
+                _ => format!(
+                    "The video stream ends {gap:.0} s before the audio, so the file looks truncated or damaged; skipped to keep the original safe."
+                ),
+            };
             Explanation::new(
                 ExplanationCategory::Decision,
                 "video_ends_early",
                 "Video ends before the audio",
-                format!(
-                    "The video stream ends {gap:.0} s before the audio, so the file looks truncated or damaged; skipped to keep the original safe."
-                ),
+                detail,
                 Some("Replace the file with a complete copy, or repair it, then rescan.".to_string()),
                 legacy_reason,
             )
