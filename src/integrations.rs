@@ -1,5 +1,5 @@
-//! Radarr and Sonarr: learn a title's original language, and ask them to
-//! rescan a folder after Alchemist replaces a file in it.
+//! Radarr and Sonarr: learn a title's original language and a film's runtime,
+//! and ask them to rescan a folder after Alchemist replaces a file in it.
 //!
 //! Every call here is best effort. A failure is logged and treated as "no
 //! information": the planner then keeps every audio language, and a missed
@@ -38,6 +38,9 @@ struct ArrTitle {
     path: String,
     #[serde(rename = "originalLanguage")]
     original_language: Option<ArrLanguage>,
+    /// Minutes; 0 when unknown.
+    #[serde(default)]
+    runtime: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,6 +54,7 @@ struct CachedTitle {
     /// The title folder as Alchemist sees it.
     local_path: PathBuf,
     original_language: Option<String>,
+    runtime_secs: Option<f64>,
 }
 
 struct CacheEntry {
@@ -133,6 +137,10 @@ async fn titles(kind: ArrKind, connection: &ArrConnection) -> Option<Vec<CachedT
                 .and_then(|language| language.name)
                 .filter(|name| !name.trim().is_empty() && !name.eq_ignore_ascii_case("unknown"))
                 .map(|name| crate::media::planner::normalize_language(&name)),
+            runtime_secs: title
+                .runtime
+                .filter(|minutes| *minutes > 0.0)
+                .map(|minutes| minutes * 60.0),
         })
         .collect();
 
@@ -185,6 +193,16 @@ pub async fn original_language_for(
     title_for(integrations, file)
         .await
         .and_then(|(_, title)| title.original_language)
+}
+
+/// Runtime of the film `file` belongs to, when Radarr knows it. Sonarr is left
+/// out: it has one runtime for all episodes of a series.
+pub async fn film_runtime_secs(integrations: &IntegrationsConfig, file: &Path) -> Option<f64> {
+    integrations.radarr.as_ref()?;
+    title_for(integrations, file)
+        .await
+        .filter(|(kind, _)| *kind == ArrKind::Radarr)
+        .and_then(|(_, title)| title.runtime_secs)
 }
 
 /// Asks Radarr or Sonarr to rescan the title that owns `file`, so it picks up

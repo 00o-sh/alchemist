@@ -86,7 +86,9 @@ export function humanizeSkipReason(reason: string): ExplanationView {
             return makeDecision(
                 "video_ends_early",
                 "Video ends before the audio",
-                `The video stream ends ${measured.gap_secs ?? "?"} s before the audio, so the file looks truncated or damaged; skipped to keep the original safe.`,
+                measured.runtime_mins
+                    ? `The video lasts ${measured.video_mins ?? "?"} min, but the film runs ${measured.runtime_mins} min according to Radarr, and the audio goes on for ${measured.gap_secs ?? "?"} s after it. The file looks cut off; skipped to keep the original safe.`
+                    : `The video stream ends ${measured.gap_secs ?? "?"} s before the audio, so the file looks truncated or damaged; skipped to keep the original safe.`,
                 "Replace the file with a complete copy, or repair it, then rescan.",
             );
         case "bpp_below_threshold":
