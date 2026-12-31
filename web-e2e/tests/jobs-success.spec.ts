@@ -290,6 +290,67 @@ test("right-click row menu copies the input path", async ({ page }) => {
   ).toBe("/media/queued.mkv");
 });
 
+test("the action menu is not cut off by the list or the window", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  await page.route("**/api/jobs/table**", async (route) => {
+    await fulfillJson(route, 200, [queuedJob]);
+  });
+  await page.goto("/jobs");
+  const row = page.locator("tbody tr").filter({ has: page.getByTitle("/media/queued.mkv") });
+
+  for (const open of [
+    () => row.getByTitle("Actions").click(),
+    () => row.click({ button: "right" }),
+  ]) {
+    await open();
+    const last = page.getByRole("menuitem", { name: "Delete" });
+    await expect(last).toBeInViewport({ ratio: 1 });
+    // Clipped by the list, it would not be what lies at its own centre.
+    expect(
+      await last.evaluate((item) => {
+        const box = item.getBoundingClientRect();
+        return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === item;
+      }),
+    ).toBe(true);
+    await page.mouse.click(5, 5);
+    await expect(page.getByRole("menu")).toHaveCount(0);
+  }
+});
+
+test("a job says what it is doing and how long that takes", async ({ page }) => {
+  await page.route("**/api/jobs/table**", async (route) => {
+    await fulfillJson(route, 200, [
+      {
+        ...encodingJob,
+        progress: 99.9,
+        step: { name: "copying", percent: 40, eta_secs: 100 },
+      },
+    ]);
+  });
+  await page.goto("/jobs");
+  await expect(page.getByText("Copying to the library 40% · about 2 min left")).toBeVisible();
+  await expect(page.getByText("Finishing", { exact: true })).toBeVisible();
+});
+
+test("a job that waits for an encoder does not read as being analyzed", async ({ page }) => {
+  await page.route("**/api/jobs/table**", async (route) => {
+    await fulfillJson(route, 200, [
+      {
+        ...encodingJob,
+        status: "analyzing",
+        progress: 0,
+        step: { name: "waiting_for_encoder", percent: null, eta_secs: null },
+      },
+    ]);
+  });
+  await page.goto("/jobs");
+  const row = page.locator("tbody tr").first();
+  await expect(row.getByText("Waiting", { exact: true })).toBeVisible();
+  await expect(row.getByText("Waiting for a free encoder")).toBeVisible();
+  await expect(row).not.toContainText("Analyzing");
+  await expect(row).not.toContainText("0%");
+});
+
 test("row menu conflicts surface blocked job details from the API", async ({ page }) => {
   await page.route("**/api/jobs/table**", async (route) => {
     await fulfillJson(route, 200, [cancelledJob]);

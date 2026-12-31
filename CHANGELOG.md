@@ -29,8 +29,13 @@ All notable changes to this project will be documented in this file.
 - **Biggest savings first.** `[transcode] queue_order = "biggest_savings"`
   (Settings → Transcoding) encodes the files likely to free the most space
   before the others.
-- **"Checking" instead of "Encoding 99.9%"** while a finished encode is joined
-  and compared with its original.
+- **What a job is doing.** The job list names the step a job is at besides
+  encoding: testing the quality, waiting, joining, copying, checking the picture
+  or the sound, or saving, with a percentage and the time left where they can be
+  measured. A finished encode no longer reads "Encoding 99.9%". The API and MCP
+  job lists and details have it as `step`.
+- **The action menu of a job is no longer cut off** at the end of the list or of
+  the window.
 - **Early stop.** An encode that is clearly not getting small enough is
   stopped after the first segments instead of running to the end and being
   thrown away.

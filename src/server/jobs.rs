@@ -406,6 +406,7 @@ pub(crate) async fn jobs_table_handler(
             let payload = jobs
                 .into_iter()
                 .map(|job| JobResponse {
+                    step: state.db.steps.get(job.id),
                     decision_explanation: explanations.get(&job.id).cloned(),
                     failure_explanation: failure_explanations.get(&job.id).cloned(),
                     job,
@@ -810,6 +811,7 @@ fn group_encode_attempts_by_run(attempts: &[crate::db::EncodeAttempt]) -> Vec<En
 pub(crate) struct JobResponse {
     #[serde(flatten)]
     job: Job,
+    step: Option<crate::db::JobStep>,
     decision_explanation: Option<Explanation>,
     failure_explanation: Option<Explanation>,
 }
@@ -817,6 +819,7 @@ pub(crate) struct JobResponse {
 #[derive(Serialize)]
 pub(crate) struct JobDetailResponse {
     job: Job,
+    step: Option<crate::db::JobStep>,
     metadata: Option<crate::media::pipeline::MediaMetadata>,
     encode_stats: Option<crate::db::DetailedEncodeStats>,
     encode_attempts: Vec<crate::db::EncodeAttempt>,
@@ -947,6 +950,7 @@ pub(crate) async fn get_job_detail_handler(
     };
 
     axum::Json(JobDetailResponse {
+        step: state.db.steps.get(id),
         job,
         metadata,
         encode_stats,

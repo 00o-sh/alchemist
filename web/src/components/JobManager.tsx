@@ -559,8 +559,18 @@ function JobManager() {
                 setMenuPosition(null);
             }
         };
+        // The menu has a fixed place in the window, so it would come apart
+        // from its row.
+        const handleScroll = () => {
+            setMenuJobId(null);
+            setMenuPosition(null);
+        };
         document.addEventListener("mousedown", handleClick);
-        return () => document.removeEventListener("mousedown", handleClick);
+        window.addEventListener("scroll", handleScroll, true);
+        return () => {
+            document.removeEventListener("mousedown", handleClick);
+            window.removeEventListener("scroll", handleScroll, true);
+        };
     }, [menuJobId]);
 
     const toggleSelect = (id: number, withShift = false) => {

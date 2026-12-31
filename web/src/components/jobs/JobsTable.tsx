@@ -2,8 +2,8 @@ import { Inbox, MoreHorizontal } from "lucide-react";
 import { useRef } from "react";
 import type { RefObject, MutableRefObject } from "react";
 import type React from "react";
-import type { EncodeBaseline, Job, ConfirmConfig } from "./types";
-import { isFinishing, isJobActive, retryCountdown } from "./types";
+import type { EncodeBaseline, Job, JobStep, ConfirmConfig } from "./types";
+import { isFinishing, isJobActive, retryCountdown, stepText, timeLeft } from "./types";
 import { normalizeDecisionExplanation } from "./JobExplanations";
 import TimeDisplay from "../ui/TimeDisplay";
 import EmptyState from "../ui/EmptyState";
@@ -28,7 +28,7 @@ interface JobsTableProps {
     openConfirm: (config: ConfirmConfig) => void;
     handleAction: (id: number, action: "cancel" | "restart" | "delete") => Promise<void>;
     handlePriority: (job: Job, priority: number, label: string) => Promise<void>;
-    getStatusBadge: (status: string, progress?: number) => React.ReactElement;
+    getStatusBadge: (status: string, progress?: number, step?: JobStep | null) => React.ReactElement;
 }
 
 const RUNNING_STATUSES = ["encoding", "analyzing", "remuxing"];
@@ -42,10 +42,7 @@ function calcEta(baselines: MutableRefObject<Map<number, EncodeBaseline>>, jobId
     // Too little to go on yet: a short glimpse gives wild numbers.
     if (elapsedMs < 20_000 || done < 0.5) return null;
     const remainingSecs = Math.round(((100 - progress) * elapsedMs) / done / 1000);
-    if (remainingSecs < 60) return `about ${remainingSecs}s left`;
-    const mins = Math.ceil(remainingSecs / 60);
-    if (mins < 90) return `about ${mins} min left`;
-    return `about ${(mins / 60).toFixed(1)} h left`;
+    return timeLeft(remainingSecs);
 }
 
 export function fileName(path: string): string {
@@ -67,6 +64,8 @@ function formatPriority(priority: number): string {
     return priority > 0 ? `Priority +${priority}` : `Priority ${priority}`;
 }
 
+const MENU_WIDTH = 192;
+
 function menuItemClass(danger = false) {
     return cn(
         "block w-full px-3 py-2 text-left text-sm",
@@ -76,7 +75,16 @@ function menuItemClass(danger = false) {
     );
 }
 
-/** One line of secondary text under the status: why it failed or was
+/** Moves a menu that would run past the edge of the window back inside. */
+function keepOnScreen(menu: HTMLDivElement | null) {
+    if (!menu) return;
+    const margin = 8;
+    const { left, top, width, height } = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(margin, Math.min(left, window.innerWidth - width - margin))}px`;
+    menu.style.top = `${Math.max(margin, Math.min(top, window.innerHeight - height - margin))}px`;
+}
+
+/** One line of secondary text under the status: what it is doing, why it failed or was
  *  skipped, how far along it is, or its quality score. */
 function StatusDetail({ job, tick, encodeStartTimes }: {
     job: Job;
@@ -87,9 +95,12 @@ function StatusDetail({ job, tick, encodeStartTimes }: {
     const parts: string[] = [];
     let title: string | undefined;
 
-    if (RUNNING_STATUSES.includes(job.status)) {
+    if (job.step) {
+        title = stepText(job.step);
+        parts.push(title);
+    } else if (RUNNING_STATUSES.includes(job.status)) {
         if (isFinishing(job.status, job.progress)) {
-            parts.push("Joining, checking and saving");
+            parts.push("Finishing up");
         } else if (job.status === "encoding") {
             const eta = calcEta(encodeStartTimes, job.id, job.progress);
             if (eta) parts.push(eta);
@@ -180,20 +191,15 @@ export function JobsTable({
                     ) : (
                         jobs.map((job) => {
                             const running = RUNNING_STATUSES.includes(job.status);
+                            // Nothing is encoded yet, so 0% would say nothing.
+                            const showProgress = running && job.status !== "analyzing";
                             return (
                                 <tr
                                     key={job.id}
                                     onClick={() => void fetchJobDetails(job.id)}
                                     onContextMenu={(event) => {
                                         event.preventDefault();
-                                        // Clamp to the viewport so a right-click near an edge
-                                        // doesn't render the menu partially offscreen.
-                                        const MENU_WIDTH = 192;
-                                        const MENU_HEIGHT_ESTIMATE = 300;
-                                        setMenuPosition({
-                                            x: Math.max(8, Math.min(event.clientX, window.innerWidth - MENU_WIDTH - 8)),
-                                            y: Math.max(8, Math.min(event.clientY, window.innerHeight - MENU_HEIGHT_ESTIMATE - 8)),
-                                        });
+                                        setMenuPosition({ x: event.clientX, y: event.clientY });
                                         setMenuJobId(job.id);
                                     }}
                                     className={cn(
@@ -230,14 +236,14 @@ export function JobsTable({
                                     </td>
                                     <td className="min-w-0 px-3 py-4 align-top">
                                         <div className="flex items-center gap-2">
-                                            {getStatusBadge(job.status, job.progress)}
-                                            {running && !isFinishing(job.status, job.progress) && (
+                                            {getStatusBadge(job.status, job.progress, job.step)}
+                                            {showProgress && !isFinishing(job.status, job.progress) && (
                                                 <span className="font-mono text-[13px] text-helios-slate">
                                                     {job.progress.toFixed(0)}%
                                                 </span>
                                             )}
                                         </div>
-                                        {running && (
+                                        {showProgress && (
                                             <div
                                                 className="mt-2 h-1 w-full max-w-[12rem] overflow-hidden rounded-full bg-helios-line/30"
                                                 role="progressbar"
@@ -257,8 +263,9 @@ export function JobsTable({
                                     <td className="py-3 pl-1 pr-2 align-top sm:pl-2 sm:pr-4" onClick={(e) => e.stopPropagation()}>
                                         <div className="relative" ref={menuJobId === job.id ? (menuRef as React.RefObject<HTMLDivElement>) : null}>
                                             <button
-                                                onClick={() => {
-                                                    setMenuPosition(null);
+                                                onClick={(event) => {
+                                                    const button = event.currentTarget.getBoundingClientRect();
+                                                    setMenuPosition({ x: button.right - MENU_WIDTH, y: button.bottom + 4 });
                                                     setMenuJobId(menuJobId === job.id ? null : job.id);
                                                 }}
                                                 aria-haspopup="menu"
@@ -268,15 +275,14 @@ export function JobsTable({
                                             >
                                                 <MoreHorizontal size={16} />
                                             </button>
-                                            {menuJobId === job.id && (
+                                            {menuJobId === job.id && menuPosition && (
                                                 <div
+                                                    key={`${menuPosition.x},${menuPosition.y}`}
+                                                    ref={keepOnScreen}
                                                     role="menu"
                                                     aria-label={`Actions for job ${job.id}`}
-                                                    style={menuPosition ? { left: menuPosition.x, top: menuPosition.y } : undefined}
-                                                    className={cn(
-                                                        "z-20 w-48 overflow-hidden rounded-md border border-helios-line bg-helios-surface py-1 shadow-lg",
-                                                        menuPosition ? "fixed" : "absolute right-0 mt-1"
-                                                    )}
+                                                    style={{ left: menuPosition.x, top: menuPosition.y, width: MENU_WIDTH }}
+                                                    className="fixed z-20 overflow-hidden rounded-md border border-helios-line bg-helios-surface py-1 shadow-lg"
                                                 >
                                                     <button role="menuitem" onClick={() => { closeMenu(); void fetchJobDetails(job.id); }} className={menuItemClass()}>View details</button>
                                                     <button role="menuitem" onClick={() => { closeMenu(); void copyInputPath(job.input_path); }} className={menuItemClass()}>Copy input path</button>

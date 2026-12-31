@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { MutableRefObject, Dispatch, SetStateAction } from "react";
-import type { EncodeBaseline, Job, JobDetail } from "./types";
+import type { EncodeBaseline, Job, JobDetail, JobStep } from "./types";
 
 interface UseJobSSEOptions {
     setJobs: Dispatch<SetStateAction<Job[]>>;
@@ -126,6 +126,23 @@ export function useJobSSE({
                         prev?.job.id === job_id
                             ? { ...prev, job: { ...prev.job, progress: percentage } }
                             : prev
+                    );
+                } catch {
+                    /* ignore malformed */
+                }
+            });
+
+            eventSource.addEventListener("step", (e) => {
+                try {
+                    const { job_id, step } = JSON.parse(e.data) as {
+                        job_id: number;
+                        step: JobStep | null;
+                    };
+                    setJobs((prev) =>
+                        prev.map((job) => job.id === job_id ? { ...job, step } : job)
+                    );
+                    setFocusedJob((prev) =>
+                        prev?.job.id === job_id ? { ...prev, step } : prev
                     );
                 } catch {
                     /* ignore malformed */

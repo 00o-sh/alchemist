@@ -61,6 +61,10 @@ pub(crate) fn sse_message_for_job_event(event: &JobEvent) -> SseMessage {
             })
             .to_string(),
         },
+        JobEvent::Step { job_id, step } => SseMessage {
+            event_name: "step",
+            data: serde_json::json!({ "job_id": job_id, "step": step }).to_string(),
+        },
         JobEvent::StateChanged { job_id, status } => SseMessage {
             event_name: "status",
             data: serde_json::json!({
