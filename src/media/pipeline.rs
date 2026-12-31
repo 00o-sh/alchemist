@@ -1724,18 +1724,22 @@ impl Pipeline {
         if temp_output_path.exists() {
             let _ = tokio::fs::remove_file(temp_output_path).await;
         }
+        let joined_path = join_path(&manifest_path, temp_output_path);
 
         let output = tokio::process::Command::new("ffmpeg")
             .args(resume_concat_args(
                 &manifest_path,
                 chapters_file.as_deref(),
                 &ffmpeg_muxer_for_container(container),
-                temp_output_path,
+                &joined_path,
             ))
             .output()
             .await?;
 
         if !output.status.success() {
+            if joined_path != temp_output_path {
+                let _ = tokio::fs::remove_file(&joined_path).await;
+            }
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let message = if stderr.is_empty() {
                 "FFmpeg concat failed".to_string()
@@ -1744,6 +1748,16 @@ impl Pipeline {
             };
             self.record_job_log(job_id, "error", &message).await;
             return Err(crate::error::AlchemistError::FFmpeg(message));
+        }
+
+        if joined_path != temp_output_path {
+            let copied = copy_in_pieces(&joined_path, temp_output_path).await;
+            let _ = tokio::fs::remove_file(&joined_path).await;
+            if let Err(err) = copied {
+                let message = format!("Could not copy the joined file to the library: {err}");
+                self.record_job_log(job_id, "error", &message).await;
+                return Err(err.into());
+            }
         }
 
         Ok(())
@@ -2150,6 +2164,63 @@ fn temp_output_path_for(path: &Path, job_id: i64) -> PathBuf {
         .and_then(|value| value.to_str())
         .unwrap_or("output");
     parent.join(format!("{filename}.alchemist.{job_id}.tmp"))
+}
+
+/// How much of a joined file is written before waiting for the disk.
+const COPY_PIECE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Where the segments are joined: beside them when they are on a scratch
+/// folder, otherwise straight in `temp_output_path`. FFmpeg's many small writes
+/// kept a network share so busy that it answered nobody else for minutes.
+fn join_path(manifest_path: &Path, temp_output_path: &Path) -> PathBuf {
+    match (manifest_path.parent(), temp_output_path.parent()) {
+        (Some(segments), Some(library)) if !segments.starts_with(library) => {
+            segments.join("joined.tmp")
+        }
+        _ => temp_output_path.to_path_buf(),
+    }
+}
+
+/// Copies a file and waits for the disk after every piece, so that a network
+/// share never has more than one piece queued and can serve reads in between.
+/// A copy that fails is removed.
+async fn copy_in_pieces(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (from, to) = (from.to_path_buf(), to.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        let copy = || -> std::io::Result<()> {
+            let mut source = std::fs::File::open(&from)?;
+            let expected = source.metadata()?.len();
+            let mut target = std::fs::File::create(&to)?;
+            let mut copied = 0;
+            loop {
+                let piece = std::io::copy(
+                    &mut source.by_ref().take(COPY_PIECE_BYTES as u64),
+                    &mut target,
+                )?;
+                if piece == 0 {
+                    break;
+                }
+                target.sync_data()?;
+                copied += piece;
+            }
+            target.sync_all()?;
+            let written = target.metadata()?.len();
+            if copied != expected || written != expected {
+                return Err(std::io::Error::other(format!(
+                    "{written} of {expected} bytes arrived"
+                )));
+            }
+            Ok(())
+        };
+        let result = copy();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&to);
+        }
+        result
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 fn resume_temp_dir_for(output_path: &Path, job_id: i64, scratch_dir: Option<&str>) -> PathBuf {
@@ -5121,6 +5192,49 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn segments_are_joined_on_the_scratch_folder_when_there_is_one() {
+        let output = Path::new("/movies/Film/Film-alchemist.mkv.alchemist.1.tmp");
+        assert_eq!(
+            join_path(
+                Path::new("/scratch/alchemist-resume-1/concat.ffconcat"),
+                output
+            ),
+            Path::new("/scratch/alchemist-resume-1/joined.tmp")
+        );
+        // Without one the segments lie beside the output, as does the join.
+        assert_eq!(
+            join_path(
+                Path::new("/movies/Film/.Film.resume-1/concat.ffconcat"),
+                output
+            ),
+            output
+        );
+    }
+
+    #[tokio::test]
+    async fn a_joined_file_is_copied_whole_or_not_at_all() -> anyhow::Result<()> {
+        let temp_root =
+            std::env::temp_dir().join(format!("alchemist_pieces_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&temp_root)?;
+        let from = temp_root.join("joined.tmp");
+        // More than one piece, and not a whole number of them.
+        let content: Vec<u8> = (0..COPY_PIECE_BYTES + 12_345)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        std::fs::write(&from, &content)?;
+        let to = temp_root.join("output.tmp");
+        std::fs::write(&to, b"left over")?;
+        copy_in_pieces(&from, &to).await?;
+        assert!(std::fs::read(&to)? == content);
+
+        let missing = temp_root.join("missing.tmp");
+        assert!(copy_in_pieces(&missing, &to).await.is_err());
+        assert!(!to.exists(), "a failed copy must not leave a file behind");
+        let _ = std::fs::remove_dir_all(temp_root);
+        Ok(())
+    }
+
     /// A film whose Italian sound goes on after the picture, of which only the
     /// English sound is kept: the copy is shorter than the source's container
     /// and still replaces it.
@@ -5200,6 +5314,10 @@ mod tests {
         let analysis = FfmpegAnalyzer.analyze(&input).await?;
         let db = Arc::new(Db::new(temp_root.join("test.db").to_string_lossy().as_ref()).await?);
         let pipeline = test_pipeline(db.clone(), false);
+        let scratch = temp_root.join("scratch");
+        std::fs::create_dir_all(&scratch)?;
+        pipeline.config.write().await.files.scratch_dir =
+            Some(scratch.to_string_lossy().into_owned());
 
         for (label, subtitles, expected_subtitles, expected_secs, source_deletable) in [
             ("kept", SubtitleStreamPlan::CopyAllCompatible, 1, 30.0, true),
@@ -5250,6 +5368,9 @@ mod tests {
                 )
                 .await?;
             assert!(result.is_some(), "{label}: resume path not taken");
+            let segments = resume_temp_dir_for(&output, job.id, scratch.to_str());
+            assert!(segments.starts_with(&scratch) && segments.is_dir());
+            assert!(!segments.join("joined.tmp").exists(), "{label}");
             let actual =
                 crate::media::analyzer::Analyzer::probe_stream_counts(&temp_output).await?;
             assert_eq!(actual.video, 1, "{label}: {actual:?}");
