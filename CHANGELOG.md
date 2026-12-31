@@ -86,6 +86,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **A poster inside a file is no longer taken for the film.** The probe did not
+  read the track flags, so a cover image larger than the picture was analyzed
+  and encoded instead of the film. Default and forced flags are read again too.
+  Files are probed once more after the update.
 - Encodes that a restart cut short are picked up again at once, before the rest
   of the queue. A restart counted as a failed attempt, so they waited five
   minutes, and up to six hours after several restarts, while other files went
