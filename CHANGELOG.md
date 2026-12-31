@@ -68,6 +68,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Encodes that a restart cut short are picked up again at once, before the rest
+  of the queue. A restart counted as a failed attempt, so they waited five
+  minutes, and up to six hours after several restarts, while other files went
+  first.
 - The first look at a Matroska file no longer reads all of it. On a network
   share the check for a picture that stops before the sound ran into its 30 s
   limit, which was slow and left that check without an answer. Files are

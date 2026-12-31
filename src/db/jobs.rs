@@ -49,6 +49,28 @@ const RECORD_SKIPPED_PATH_SQL: &str =
 /// re-analyzed. Every id-list query chunks through this instead.
 const ID_CHUNK: usize = 500;
 
+/// A queued job whose encode was cut short by a restart or by stopping the
+/// engine, with its finished parts still there. That was not a failed attempt,
+/// so it does not wait before its next one, and it goes first.
+macro_rules! interrupted_sql {
+    () => {
+        "(EXISTS (SELECT 1 FROM job_resume_sessions s WHERE s.job_id = jobs.id)
+          AND COALESCE((SELECT a.outcome FROM encode_attempts a WHERE a.job_id = jobs.id
+                        ORDER BY a.id DESC LIMIT 1), '') = 'cancelled')"
+    };
+}
+
+/// The order in which queued jobs are encoded.
+macro_rules! queue_order_sql {
+    () => {
+        concat!(
+            "COALESCE(priority, 0) DESC, ",
+            interrupted_sql!(),
+            " DESC, quality_retries ASC, created_at ASC, id ASC"
+        )
+    };
+}
+
 impl Db {
     /// Requeue every job left mid-flight by an unclean shutdown. Deliberately
     /// includes archived rows: nothing can still be running them after a
@@ -180,7 +202,8 @@ impl Db {
 
     pub async fn get_next_job(&self) -> Result<Option<Job>> {
         let job = sqlx::query_as::<_, Job>(
-            "SELECT id, input_path, output_path, status, NULL as decision_reason,
+            concat!(
+                "SELECT id, input_path, output_path, status, NULL as decision_reason,
                     COALESCE(priority, 0) as priority, COALESCE(CAST(progress AS REAL), 0.0) as progress,
                     COALESCE(attempt_count, 0) as attempt_count,
                     NULL as vmaf_score,
@@ -191,6 +214,9 @@ impl Db {
                AND archived = 0
                AND (
                     COALESCE(attempt_count, 0) = 0
+                    OR ",
+                interrupted_sql!(),
+                "
                     OR CASE
                         WHEN COALESCE(attempt_count, 0) = 1 THEN datetime(updated_at, '+5 minutes')
                         WHEN COALESCE(attempt_count, 0) = 2 THEN datetime(updated_at, '+15 minutes')
@@ -198,7 +224,10 @@ impl Db {
                         ELSE datetime(updated_at, '+360 minutes')
                     END <= datetime('now')
                )
-             ORDER BY priority DESC, quality_retries ASC, created_at ASC LIMIT 1",
+             ORDER BY ",
+                queue_order_sql!(),
+                " LIMIT 1"
+            ),
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -250,9 +279,10 @@ impl Db {
                  FROM jobs
                  WHERE status = 'queued'
                    AND archived = 0
-                   {}
+                   {device_exclusion}
                    AND (
                         COALESCE(attempt_count, 0) = 0
+                        OR {interrupted}
                         OR CASE
                             WHEN COALESCE(attempt_count, 0) = 1 THEN datetime(updated_at, '+5 minutes')
                             WHEN COALESCE(attempt_count, 0) = 2 THEN datetime(updated_at, '+15 minutes')
@@ -260,7 +290,7 @@ impl Db {
                             ELSE datetime(updated_at, '+360 minutes')
                         END <= datetime('now')
                    )
-                 ORDER BY priority DESC, quality_retries ASC, created_at ASC LIMIT 1
+                 ORDER BY {order} LIMIT 1
              )
              RETURNING id, input_path, output_path, status, NULL as decision_reason,
                        COALESCE(priority, 0) as priority, COALESCE(CAST(progress AS REAL), 0.0) as progress,
@@ -268,10 +298,11 @@ impl Db {
                        NULL as vmaf_score,
                        created_at, updated_at,
                        input_metadata_json, source_device",
-            device_exclusion,
+            interrupted = interrupted_sql!(),
+            order = queue_order_sql!(),
         );
 
-        // Audited: `device_exclusion` is built only from fixed literals.
+        // Audited: every part is built only from fixed literals.
         let job = sqlx::query_as::<_, Job>(sqlx::AssertSqlSafe(sql))
             .fetch_optional(&self.pool)
             .await?;
@@ -367,7 +398,7 @@ impl Db {
                    AND NOT EXISTS (
                        SELECT 1 FROM conversion_jobs c WHERE c.linked_job_id = j.id
                    )
-                 ORDER BY j.priority DESC, j.quality_retries ASC, j.created_at ASC LIMIT 1
+                 ORDER BY j.priority DESC, j.quality_retries ASC, j.created_at ASC, j.id ASC LIMIT 1
              )
              RETURNING id, input_path, output_path, status, NULL as decision_reason,
                        COALESCE(priority, 0) as priority, COALESCE(CAST(progress AS REAL), 0.0) as progress,
@@ -1236,41 +1267,18 @@ impl Db {
     }
 
     pub async fn get_queue_position(&self, job_id: i64) -> Result<Option<u32>> {
-        let row = sqlx::query(
-            "SELECT priority, quality_retries, created_at FROM jobs WHERE id = ? AND status = 'queued' AND archived = 0",
-        )
+        let position: Option<i64> = sqlx::query_scalar(concat!(
+            "SELECT position FROM (
+                 SELECT id, ROW_NUMBER() OVER (ORDER BY ",
+            queue_order_sql!(),
+            ") AS position
+                 FROM jobs WHERE status = 'queued' AND archived = 0
+             ) WHERE id = ?",
+        ))
         .bind(job_id)
         .fetch_optional(&self.pool)
         .await?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
-
-        let priority: i64 = row.get("priority");
-        let quality_retries: i64 = row.get("quality_retries");
-        let created_at: String = row.get("created_at");
-
-        let pos: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM jobs
-             WHERE status = 'queued'
-               AND archived = 0
-               AND (
-                   priority > ?
-                   OR (priority = ? AND quality_retries < ?)
-                   OR (priority = ? AND quality_retries = ? AND created_at < ?)
-               )",
-        )
-        .bind(priority)
-        .bind(priority)
-        .bind(quality_retries)
-        .bind(priority)
-        .bind(quality_retries)
-        .bind(&created_at)
-        .fetch_one(&self.pool)
-        .await?;
-
-        Ok(Some((pos + 1) as u32))
+        Ok(position.and_then(|position| u32::try_from(position).ok()))
     }
 
     pub async fn get_resume_session(&self, job_id: i64) -> Result<Option<JobResumeSession>> {
@@ -2207,6 +2215,67 @@ mod tests {
             db.get_jobs_by_status(JobState::Analyzing).await?.len(),
             job_count
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
+        Ok(())
+    }
+
+    /// A restart in the middle of an encode is not a failed attempt: the job is
+    /// picked up again at once and before the files that wait their turn.
+    #[tokio::test]
+    async fn an_interrupted_encode_is_picked_up_first() -> anyhow::Result<()> {
+        let db_path = std::env::temp_dir().join(format!(
+            "alchemist_interrupted_first_{}.db",
+            rand::random::<u64>()
+        ));
+        let db = Db::new(db_path.to_string_lossy().as_ref()).await?;
+        let mut ids = Vec::new();
+        for name in ["waiting.mkv", "failed.mkv", "interrupted.mkv"] {
+            let output = format!("out-{name}");
+            db.enqueue_job(Path::new(name), Path::new(&output), SystemTime::UNIX_EPOCH)
+                .await?;
+            let job = db.get_job_by_input_path(name).await?;
+            ids.push(job.ok_or_else(|| anyhow::anyhow!("missing job"))?.id);
+        }
+        for (id, outcome) in [(ids[1], "failed"), (ids[2], "cancelled")] {
+            db.increment_attempt_count(id).await?;
+            db.update_job_status(id, JobState::Encoding).await?;
+            db.upsert_resume_session(&UpsertJobResumeSessionInput {
+                job_id: id,
+                strategy: "segment_v1".to_string(),
+                plan_hash: "plan".to_string(),
+                mtime_hash: "mtime".to_string(),
+                temp_dir: format!("/tmp/alchemist-resume-{id}"),
+                concat_manifest_path: "concat.txt".to_string(),
+                segment_length_secs: 600,
+                status: "active".to_string(),
+            })
+            .await?;
+            db.insert_encode_attempt(crate::db::EncodeAttemptInput {
+                job_id: id,
+                attempt_number: 1,
+                started_at: None,
+                outcome: outcome.to_string(),
+                failure_code: None,
+                failure_summary: None,
+                input_size_bytes: None,
+                output_size_bytes: None,
+                encode_time_seconds: None,
+            })
+            .await?;
+        }
+        db.reset_interrupted_jobs().await?;
+
+        assert_eq!(db.get_queue_position(ids[2]).await?, Some(1));
+        let next = db.get_next_job().await?.map(|job| job.id);
+        assert_eq!(next, Some(ids[2]));
+        let mut claimed = Vec::new();
+        while let Some(job) = db.claim_next_job().await? {
+            claimed.push(job.id);
+        }
+        // The failed one still waits its five minutes.
+        assert_eq!(claimed, [ids[2], ids[0]]);
 
         drop(db);
         let _ = std::fs::remove_file(db_path);
