@@ -1,15 +1,14 @@
 # Fork: build ghcr.io/00o-sh/alchemist from Dockerfile.fork, following
 # home-operations/containers: semver tags from VERSION plus `rolling`
-# (consumers pin the digest), amd64 and arm64, rootless as nobody, build
+# (consumers pin the digest), amd64 only, rootless as nobody, build
 # provenance and an SBOM attested, a grype scan, and a smoke test on a
 # read-only root. The image is scanned before it is pushed, so a critical
-# finding stops the push. Pull requests build, smoke-test and scan the amd64
-# image without logging in or pushing; both run only when the image's inputs
-# change.
+# finding stops the push. Pull requests that change the image itself build,
+# smoke-test and scan it without logging in or pushing.
 #
-# Each architecture builds on its own native runner, is smoke-tested and
-# scanned there, and is pushed by digest; the merge job then joins the digests
-# into one multi-arch tag set and attests it.
+# The build job pushes by digest; the merge job then tags and attests it. To
+# add an architecture, add it to the matrix and raise the count in the merge
+# job.
 name: Fork image
 
 on:
@@ -28,17 +27,14 @@ on:
       - 'Dockerfile.fork'
       - '.dockerignore'
       - '.github/workflows/fork-image.yml'
+  # Only what can break the image and nothing else. A code change is built,
+  # smoke-tested and scanned after the merge, before anything is pushed.
   pull_request:
     paths:
-      - 'src/**'
-      - 'web/**'
-      - 'docs/**'
-      - 'migrations/**'
-      - 'tests/fixtures/**'
       - 'build.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'VERSION'
+      - 'web/bun.lock'
       - 'Dockerfile.fork'
       - '.dockerignore'
       - '.github/workflows/fork-image.yml'
@@ -65,8 +61,9 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        # PRs build amd64 only; main builds both.
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"arch":"amd64","runner":"ubuntu-26.04"}]' || '[{"arch":"amd64","runner":"ubuntu-26.04"},{"arch":"arm64","runner":"ubuntu-26.04-arm"}]') }}
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -163,7 +160,7 @@ jobs:
 
   merge:
     if: github.repository == '00o-sh/alchemist' && github.event_name != 'pull_request'
-    name: Publish multi-arch tags
+    name: Publish tags
     needs: build
     runs-on: ubuntu-26.04
     permissions:
@@ -207,10 +204,10 @@ jobs:
             type=raw,value=rolling
 
       - id: index
-        name: Create the multi-arch tags
+        name: Create the tags
         working-directory: /tmp/digests
         run: |
-          test "$(ls | wc -l)" = 2
+          test "$(ls | wc -l)" = 1
           # shellcheck disable=SC2046
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
