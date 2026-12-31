@@ -134,7 +134,7 @@ requires at least one day in every window.
 
 | Field | Type | Default | Description |
 |------|------|---------|-------------|
-| `enable_vmaf` | bool | `false` | Check the picture after each encode: up to five 10-second clips, lined up with the source and scored with VMAF. Needs an FFmpeg with libvmaf (`ALCHEMIST_VMAF_FFMPEG`, else `ffmpeg-vmaf`, else `ffmpeg`) |
+| `enable_vmaf` | bool | `false` | Check the picture after each encode: up to five 10-second clips, or one from each 10 minutes of a longer film, lined up with the source and scored with VMAF. Needs an FFmpeg with libvmaf (`ALCHEMIST_VMAF_FFMPEG`, else `ffmpeg-vmaf`, else `ffmpeg`) |
 | `min_vmaf_score` | float | `90.0` | Minimum average score |
 | `min_clip_vmaf_score` | float | `80.0` | Minimum score of the worst clip |
 | `revert_on_low_quality` | bool | `true` | Throw the encode away if either score is too low |

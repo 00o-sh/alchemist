@@ -5,7 +5,7 @@ area: "quality"
 order: 10
 ---
 
-The picture check is optional. After an encode finishes, Alchemist takes up to five 10-second clips spread through the film, lines each one up with the source frame by frame, and scores it with VMAF from 0 to 100.
+The picture check is optional. After an encode finishes, Alchemist takes up to five 10-second clips spread through the film, or one from each 10 minutes of a film longer than 50, lines each one up with the source frame by frame, and scores it with VMAF from 0 to 100.
 
 Higher scores mean the clip looks more like the source. An average of 90 is conservative for most space-saving profiles. The minimum for any single clip catches a film that is fine except for one bad stretch.
 
