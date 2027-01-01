@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Leave what people watch alone.** With `leave_watched = true` (Settings →
+  Transcoding), films and shows that somebody played in the last 12 months are
+  not touched. They wait in the queue until the setting is off. Needs Tautulli.
 - **What nobody watches goes first.** With `queue_order = "unwatched_first"`
   (Settings → Transcoding), films and shows that nobody played in the last 12
   months are converted first, and what people watch comes last. It needs

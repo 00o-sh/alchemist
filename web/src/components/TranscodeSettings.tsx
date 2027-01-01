@@ -29,6 +29,7 @@ interface TranscodeSettingsPayload {
     };
     lossless_audio?: "opus" | "copy";
     queue_order?: "added" | "biggest_savings" | "unwatched_first";
+    leave_watched?: boolean;
     dolby_vision?: "skip" | "hdr10";
 }
 
@@ -384,6 +385,13 @@ export default function TranscodeSettings() {
                     </select>
                     <p className="text-[13px] text-helios-slate">Files with a higher priority still go first.</p>
                 </div>
+
+                <ToggleRow
+                    title="Leave what people watch alone"
+                    body="Films and shows that somebody played in the last 12 months stay as they are and wait in the queue until this is off. Needs Tautulli."
+                    checked={settings.leave_watched ?? false}
+                    onChange={(checked) => setSettings({ ...settings, leave_watched: checked })}
+                />
 
                 <div className="space-y-1.5">
                     <label htmlFor="transcode-lossless-audio" className="block text-sm text-helios-slate">

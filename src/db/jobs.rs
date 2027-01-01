@@ -1,4 +1,4 @@
-use crate::config::QueueOrder;
+use crate::config::{QueueOrder, QueueRule};
 use crate::error::Result;
 use crate::explanations::{
     Explanation, decision_from_legacy, explanation_from_json, explanation_to_json,
@@ -107,6 +107,16 @@ macro_rules! unwatched_first_sql {
             expected_savings_sql!()
         )
     };
+}
+
+/// Which queued files may be taken. One of which it is not known yet whether it
+/// was played is left alone as well.
+fn allowed_sql(queue: QueueRule) -> &'static str {
+    if queue.leave_watched {
+        "COALESCE(recently_played, 1) = 0"
+    } else {
+        "1 = 1"
+    }
 }
 
 fn queue_order_sql(order: QueueOrder) -> &'static str {
@@ -246,7 +256,8 @@ impl Db {
         Ok(())
     }
 
-    pub async fn get_next_job(&self, order: QueueOrder) -> Result<Option<Job>> {
+    pub async fn get_next_job(&self, queue: impl Into<QueueRule>) -> Result<Option<Job>> {
+        let queue = queue.into();
         let sql = format!(
             "SELECT id, input_path, output_path, status, NULL as decision_reason,
                     COALESCE(priority, 0) as priority, COALESCE(CAST(progress AS REAL), 0.0) as progress,
@@ -257,6 +268,7 @@ impl Db {
              FROM jobs
              WHERE status = 'queued'
                AND archived = 0
+               AND {allowed}
                AND (
                     COALESCE(attempt_count, 0) = 0
                     OR {interrupted}
@@ -269,7 +281,8 @@ impl Db {
                )
              ORDER BY {order} LIMIT 1",
             interrupted = interrupted_sql!(),
-            order = queue_order_sql(order),
+            order = queue_order_sql(queue.order),
+            allowed = allowed_sql(queue),
         );
         // Audited: every part is built only from fixed literals.
         let job = sqlx::query_as::<_, Job>(sqlx::AssertSqlSafe(sql))
@@ -299,8 +312,9 @@ impl Db {
     pub async fn claim_next_job_with_mode(
         &self,
         mode: crate::config::EngineMode,
-        order: QueueOrder,
+        queue: impl Into<QueueRule>,
     ) -> Result<Option<Job>> {
+        let queue = queue.into();
         let active_states = "('analyzing', 'encoding', 'remuxing', 'resuming')";
         let device_exclusion = match mode {
             crate::config::EngineMode::Balanced => format!(
@@ -324,6 +338,7 @@ impl Db {
                  FROM jobs
                  WHERE status = 'queued'
                    AND archived = 0
+                   AND {allowed}
                    {device_exclusion}
                    AND (
                         COALESCE(attempt_count, 0) = 0
@@ -344,7 +359,8 @@ impl Db {
                        created_at, updated_at,
                        input_metadata_json, source_device",
             interrupted = interrupted_sql!(),
-            order = queue_order_sql(order),
+            order = queue_order_sql(queue.order),
+            allowed = allowed_sql(queue),
         );
 
         // Audited: every part is built only from fixed literals.
@@ -431,19 +447,20 @@ impl Db {
 
     /// Takes the next queued file whose test clips have not run yet, in the order
     /// the files are encoded. Files that failed before are left to their turn.
-    pub async fn claim_next_precheck(&self, order: QueueOrder) -> Result<Option<Job>> {
+    pub async fn claim_next_precheck(&self, queue: impl Into<QueueRule>) -> Result<Option<Job>> {
+        let queue = queue.into();
         let sql = format!(
             "UPDATE jobs
              SET status = 'analyzing', updated_at = CURRENT_TIMESTAMP
              WHERE id = (
                  SELECT id FROM jobs
-                 WHERE status = 'queued' AND archived = 0
+                 WHERE status = 'queued' AND archived = 0 AND {allowed}
                    AND quality_tested = 0 AND COALESCE(attempt_count, 0) = 0
                    AND EXISTS (SELECT 1 FROM decisions d WHERE d.job_id = jobs.id)
                    AND NOT EXISTS (
                        SELECT 1 FROM conversion_jobs c WHERE c.linked_job_id = jobs.id
                    )
-                 ORDER BY {} LIMIT 1
+                 ORDER BY {order} LIMIT 1
              )
              RETURNING id, input_path, output_path, status, NULL as decision_reason,
                        COALESCE(priority, 0) as priority, COALESCE(CAST(progress AS REAL), 0.0) as progress,
@@ -451,9 +468,10 @@ impl Db {
                        NULL as vmaf_score,
                        created_at, updated_at,
                        input_metadata_json, source_device",
-            queue_order_sql(order),
+            order = queue_order_sql(queue.order),
+            allowed = allowed_sql(queue),
         );
-        // Audited: the order is a fixed literal.
+        // Audited: every part is built only from fixed literals.
         let job = sqlx::query_as::<_, Job>(sqlx::AssertSqlSafe(sql))
             .fetch_optional(&self.pool)
             .await?;
@@ -1290,15 +1308,22 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    pub async fn get_queue_position(&self, job_id: i64, order: QueueOrder) -> Result<Option<u32>> {
+    /// `None` too for a file that `queue` leaves alone.
+    pub async fn get_queue_position(
+        &self,
+        job_id: i64,
+        queue: impl Into<QueueRule>,
+    ) -> Result<Option<u32>> {
+        let queue = queue.into();
         let sql = format!(
             "SELECT position FROM (
-                 SELECT id, ROW_NUMBER() OVER (ORDER BY {}) AS position
-                 FROM jobs WHERE status = 'queued' AND archived = 0
+                 SELECT id, ROW_NUMBER() OVER (ORDER BY {order}) AS position
+                 FROM jobs WHERE status = 'queued' AND archived = 0 AND {allowed}
              ) WHERE id = ?",
-            queue_order_sql(order),
+            order = queue_order_sql(queue.order),
+            allowed = allowed_sql(queue),
         );
-        // Audited: the order is a fixed literal.
+        // Audited: every part is built only from fixed literals.
         let position: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(job_id)
             .fetch_optional(&self.pool)
@@ -1706,6 +1731,14 @@ impl Db {
         sqlx::query("UPDATE jobs SET output_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(path.to_string_lossy().as_ref())
             .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Forgets what was played, so that nothing old counts once it matters again.
+    pub async fn forget_recently_played(&self) -> Result<()> {
+        sqlx::query("UPDATE jobs SET recently_played = NULL WHERE recently_played IS NOT NULL")
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -2415,6 +2448,50 @@ mod tests {
             claimed.push(job.id);
         }
         assert_eq!(claimed, [ids[2], ids[1], ids[0]]);
+
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn what_people_watch_is_left_alone() -> anyhow::Result<()> {
+        let db_path =
+            std::env::temp_dir().join(format!("alchemist_watched_{}.db", rand::random::<u64>()));
+        let db = Db::new(db_path.to_string_lossy().as_ref()).await?;
+        let mut ids = Vec::new();
+        for name in ["friends.mkv", "old.mkv"] {
+            let output = format!("out-{name}");
+            db.enqueue_job(Path::new(name), Path::new(&output), SystemTime::UNIX_EPOCH)
+                .await?;
+            let job = db.get_job_by_input_path(name).await?;
+            ids.push(job.ok_or_else(|| anyhow::anyhow!("missing job"))?.id);
+        }
+        // Not even a high priority gets it encoded.
+        db.set_job_priority(ids[0], 100).await?;
+        let leave = QueueRule {
+            order: QueueOrder::Added,
+            leave_watched: true,
+        };
+        let mode = crate::config::EngineMode::Throughput;
+        // Nothing is known yet, so nothing is touched.
+        assert!(db.get_next_job(leave).await?.is_none());
+        assert!(db.claim_next_job_with_mode(mode, leave).await?.is_none());
+
+        db.note_recently_played(|path| path.starts_with("friends"))
+            .await?;
+        assert_eq!(db.get_queue_position(ids[0], leave).await?, None);
+        assert_eq!(db.get_queue_position(ids[1], leave).await?, Some(1));
+        let claimed = db.claim_next_job_with_mode(mode, leave).await?;
+        assert_eq!(claimed.map(|job| job.id), Some(ids[1]));
+        assert!(db.claim_next_job_with_mode(mode, leave).await?.is_none());
+
+        db.forget_recently_played().await?;
+        assert!(db.claim_next_job_with_mode(mode, leave).await?.is_none());
+
+        // Allowed again.
+        let claimed = db.claim_next_job_with_mode(mode, QueueOrder::Added).await?;
+        assert_eq!(claimed.map(|job| job.id), Some(ids[0]));
 
         drop(db);
         let _ = std::fs::remove_file(db_path);

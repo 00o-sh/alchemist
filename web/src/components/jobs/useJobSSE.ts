@@ -97,6 +97,7 @@ export function useJobSSE({
                             ? {
                                 ...prev,
                                 queue_position: status === "queued" ? prev.queue_position : null,
+                                left_for_viewers: status === "queued" && prev.left_for_viewers,
                                 job: {
                                     ...prev.job,
                                     status,
