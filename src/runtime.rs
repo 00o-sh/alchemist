@@ -57,25 +57,32 @@ fn default_data_dir() -> PathBuf {
     }
 }
 
+/// An environment variable that says something. Compose files often pass one
+/// on that is empty, and that means "not set".
+pub fn env_value(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
 pub fn config_path() -> PathBuf {
-    if let Ok(path) = env::var("ALCHEMIST_CONFIG_PATH").or_else(|_| env::var("ALCHEMIST_CONFIG")) {
+    if let Some(path) = env_value("ALCHEMIST_CONFIG_PATH").or_else(|| env_value("ALCHEMIST_CONFIG"))
+    {
         return PathBuf::from(path);
     }
     default_data_dir().join(DEFAULT_CONFIG_PATH)
 }
 
 pub fn db_path() -> PathBuf {
-    if let Ok(path) = env::var("ALCHEMIST_DB_PATH") {
+    if let Some(path) = env_value("ALCHEMIST_DB_PATH") {
         return PathBuf::from(path);
     }
-    if let Ok(data_dir) = env::var("ALCHEMIST_DATA_DIR") {
+    if let Some(data_dir) = env_value("ALCHEMIST_DATA_DIR") {
         return Path::new(&data_dir).join(DEFAULT_DB_PATH);
     }
     default_data_dir().join(DEFAULT_DB_PATH)
 }
 
 pub fn temp_dir() -> PathBuf {
-    if let Ok(temp_dir) = env::var("ALCHEMIST_TEMP_DIR") {
+    if let Some(temp_dir) = env_value("ALCHEMIST_TEMP_DIR") {
         return PathBuf::from(temp_dir);
     }
     default_data_dir().join(DEFAULT_TEMP_DIR)
@@ -85,10 +92,10 @@ pub fn temp_dir() -> PathBuf {
 /// the database by default so operators have one place for state. Overridable
 /// via `ALCHEMIST_LOG_DIR`, and follows `ALCHEMIST_DATA_DIR` like the DB.
 pub fn log_dir() -> PathBuf {
-    if let Ok(dir) = env::var("ALCHEMIST_LOG_DIR") {
+    if let Some(dir) = env_value("ALCHEMIST_LOG_DIR") {
         return PathBuf::from(dir);
     }
-    if let Ok(data_dir) = env::var("ALCHEMIST_DATA_DIR") {
+    if let Some(data_dir) = env_value("ALCHEMIST_DATA_DIR") {
         return Path::new(&data_dir).join(DEFAULT_LOG_DIR);
     }
     default_data_dir().join(DEFAULT_LOG_DIR)
@@ -121,6 +128,18 @@ pub fn log_format() -> LogFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_variable_counts_as_not_set() {
+        const NAME: &str = "ALCHEMIST_TEST_EMPTY_VARIABLE";
+        // SAFETY: no other test reads this variable.
+        unsafe { std::env::set_var(NAME, " ") };
+        assert_eq!(env_value(NAME), None);
+        unsafe { std::env::set_var(NAME, "secret") };
+        assert_eq!(env_value(NAME).as_deref(), Some("secret"));
+        unsafe { std::env::remove_var(NAME) };
+        assert_eq!(env_value(NAME), None);
+    }
 
     #[test]
     fn env_override_takes_priority_for_config() {

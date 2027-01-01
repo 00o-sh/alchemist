@@ -1972,6 +1972,188 @@ async fn setup_html_routes_allow_lan_clients() -> std::result::Result<(), Box<dy
     Ok(())
 }
 
+#[test]
+fn a_page_address_cannot_leave_the_web_folder() {
+    for path in [
+        "C:/Windows/win.ini",
+        "x/c:y",
+        "a\0b",
+        "..",
+        "a/../b",
+        "a\\..\\b",
+    ] {
+        assert_eq!(sanitize_asset_path(path), None, "{path:?}");
+    }
+    assert_eq!(
+        sanitize_asset_path("_astro//app.js").as_deref(),
+        Some("_astro/app.js")
+    );
+}
+
+#[tokio::test]
+async fn setup_opens_only_under_a_name_of_this_network()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let (_state, app, config_path, db_path) = build_test_app(true, 8, |_| {}).await?;
+    for (host, opens) in [
+        ("192.168.1.111:3000", true),
+        ("[fd00::1]:3000", true),
+        ("localhost:3000", true),
+        ("tower:3000", true),
+        ("Tower.local:3000", true),
+        ("nas.home.arpa", true),
+        ("rebind.example.com:3000", false),
+        ("192.168.1.111.example.com", false),
+    ] {
+        let request = request_from_peer(
+            [192, 168, 1, 25],
+            Method::GET,
+            "/api/setup/status",
+            &[("Host", host)],
+        );
+        let status = app.clone().oneshot(request).await?.status();
+        assert_eq!(status == StatusCode::OK, opens, "{host}: {status}");
+    }
+    cleanup_paths(&[config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn setup_stays_shut_when_a_trusted_proxy_does_not_name_the_client()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let (_state, app, config_path, db_path) = build_test_app(true, 8, |config| {
+        config.system.trusted_proxies = vec!["172.18.0.2".to_string()];
+    })
+    .await?;
+    for (headers, opens) in [
+        (&[("X-Forwarded-For", "192.168.1.25")][..], true),
+        (&[("X-Forwarded-For", "127.0.0.1")][..], true),
+        (&[("X-Real-IP", "192.168.1.25")][..], true),
+        (&[("X-Forwarded-For", "unknown")][..], false),
+        (&[("Forwarded", "for=203.0.113.9")][..], false),
+        (&[("X-Real-IP", "203.0.113.9:4711")][..], false),
+    ] {
+        let request =
+            request_from_peer(DOCKER_PROXY_PEER, Method::GET, "/api/setup/status", headers);
+        let status = app.clone().oneshot(request).await?.status();
+        assert_eq!(status == StatusCode::OK, opens, "{headers:?}: {status}");
+    }
+    cleanup_paths(&[config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn setup_can_read_the_settings_but_not_change_them()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let (_state, app, config_path, db_path) = build_test_app(true, 8, |_| {}).await?;
+    for (method, expected) in [
+        (Method::GET, StatusCode::OK),
+        (Method::PUT, StatusCode::UNAUTHORIZED),
+    ] {
+        let request = lan_request(method, "/api/settings/bundle", Body::empty());
+        assert_eq!(app.clone().oneshot(request).await?.status(), expected);
+    }
+    cleanup_paths(&[config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn setup_makes_one_account_only() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let watch_dir = temp_path("alchemist_setup_once", "dir");
+    std::fs::create_dir_all(&watch_dir)?;
+    let (state, app, config_path, db_path) = build_test_app(true, 8, |config| {
+        config.hardware.preferred_vendor = Some("cpu".to_string());
+    })
+    .await?;
+    let mut settings = crate::config::Config::default();
+    settings.scanner.directories = vec![watch_dir.to_string_lossy().to_string()];
+    let setup = |username: &str| {
+        let body = json!({
+            "username": username,
+            "password": "password123",
+            "settings": settings,
+        });
+        let mut request = localhost_request(
+            Method::POST,
+            "/api/setup/complete",
+            Body::from(body.to_string()),
+        );
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+        app.clone().oneshot(request)
+    };
+    let (first, second) = tokio::join!(setup("owner"), setup("other"));
+    let mut statuses = [first?.status(), second?.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::FORBIDDEN]);
+
+    // Nor when the server still thinks that setup is open.
+    state
+        .setup_required
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(setup("third").await?.status(), StatusCode::FORBIDDEN);
+
+    cleanup_paths(&[watch_dir, config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_logout_that_fails_says_so() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let (state, app, config_path, db_path) = build_test_app(false, 8, |_| {}).await?;
+    let token = create_session(state.db.as_ref()).await?;
+    state.db.pool.close().await;
+    let mut request = localhost_request(Method::POST, "/api/auth/logout", Body::empty());
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        header::HeaderValue::from_str(&format!("Bearer {token}"))?,
+    );
+    let response = app.clone().oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    cleanup_paths(&[config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_path_outside_the_library_says_nothing_about_the_file()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let library = temp_path("alchemist_enqueue_library", "dir");
+    let outside = temp_path("alchemist_enqueue_outside", "dir");
+    std::fs::create_dir_all(&library)?;
+    std::fs::create_dir_all(&outside)?;
+    std::fs::write(outside.join("there.mkv"), "x")?;
+    let directory = library.to_string_lossy().to_string();
+    let (state, _app, config_path, db_path) = build_test_app(false, 8, move |config| {
+        config.scanner.directories = vec![directory];
+    })
+    .await?;
+    let answer = |path: std::path::PathBuf| {
+        let state = state.clone();
+        async move {
+            crate::server::jobs::enqueue_job_from_submitted_path(&state, &path.to_string_lossy())
+                .await
+                .map(|_| ())
+        }
+    };
+    let there = answer(outside.join("there.mkv")).await;
+    assert!(
+        matches!(there, Err((StatusCode::FORBIDDEN, _, _))),
+        "{there:?}"
+    );
+    assert_eq!(answer(outside.join("missing.mkv")).await, there);
+    assert_eq!(answer(outside.clone()).await, there);
+    let around = library.join("..").join("missing").join("x.mkv");
+    assert_eq!(answer(around).await, there);
+    // Inside the library the answer stays helpful.
+    let inside = answer(library.join("missing.mkv")).await;
+    assert!(
+        matches!(inside, Err((_, "ENQUEUE_PATH_UNRESOLVED", _))),
+        "{inside:?}"
+    );
+    cleanup_paths(&[library, outside, config_path, db_path]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn setup_html_routes_reject_public_clients()
 -> std::result::Result<(), Box<dyn std::error::Error>> {

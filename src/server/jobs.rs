@@ -113,35 +113,6 @@ pub(crate) async fn enqueue_job_from_submitted_path(
         ));
     }
 
-    let canonical_path = match tokio::fs::canonicalize(&requested_path).await {
-        Ok(path) => path,
-        Err(err) => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "ENQUEUE_PATH_UNRESOLVED",
-                format!("Unable to resolve path: {err}"),
-            ));
-        }
-    };
-
-    let metadata = match tokio::fs::metadata(&canonical_path).await {
-        Ok(metadata) => metadata,
-        Err(err) => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "ENQUEUE_METADATA_READ_FAILED",
-                format!("Unable to read file metadata: {err}"),
-            ));
-        }
-    };
-    if !metadata.is_file() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "ENQUEUE_PATH_NOT_FILE",
-            "Path must point to a file.".to_string(),
-        ));
-    }
-
     // Loaded once and reused for both the allow-list check and source-root
     // resolution below. Previously this was fetched twice, and the first fetch
     // swallowed its error — a database blip silently narrowed the allow-list and
@@ -170,6 +141,35 @@ pub(crate) async fn enqueue_job_from_submitted_path(
     };
     allowed_roots.extend(watch_dirs.iter().map(|wd| PathBuf::from(&wd.path)));
 
+    let forbidden = (
+        StatusCode::FORBIDDEN,
+        "ENQUEUE_PATH_FORBIDDEN",
+        "Access to this path is restricted. It must be within a configured library folder."
+            .to_string(),
+    );
+
+    let canonical_path = match tokio::fs::canonicalize(&requested_path).await {
+        Ok(path) => path,
+        Err(err) => {
+            // Outside the library the answer must not say whether the file
+            // exists.
+            let inside = allowed_roots
+                .iter()
+                .any(|root| requested_path.starts_with(root))
+                && !requested_path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir);
+            if !inside {
+                return Err(forbidden);
+            }
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "ENQUEUE_PATH_UNRESOLVED",
+                format!("Unable to resolve path: {err}"),
+            ));
+        }
+    };
+
     let mut is_allowed = false;
     for root in allowed_roots {
         if let Ok(canonical_root) = tokio::fs::canonicalize(&root).await
@@ -181,11 +181,24 @@ pub(crate) async fn enqueue_job_from_submitted_path(
     }
 
     if !is_allowed {
+        return Err(forbidden);
+    }
+
+    let metadata = match tokio::fs::metadata(&canonical_path).await {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "ENQUEUE_METADATA_READ_FAILED",
+                format!("Unable to read file metadata: {err}"),
+            ));
+        }
+    };
+    if !metadata.is_file() {
         return Err((
-            StatusCode::FORBIDDEN,
-            "ENQUEUE_PATH_FORBIDDEN",
-            "Access to this path is restricted. It must be within a configured library folder."
-                .to_string(),
+            StatusCode::BAD_REQUEST,
+            "ENQUEUE_PATH_NOT_FILE",
+            "Path must point to a file.".to_string(),
         ));
     }
 

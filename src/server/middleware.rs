@@ -228,7 +228,18 @@ pub(crate) async fn auth_middleware(
                 LanGate::Refused
             }
         } else {
-            lan_gate(&req, &state)
+            match lan_gate(&req, &state) {
+                LanGate::Allowed if !setup_host_is_local(&req, &state.trusted_proxies) => {
+                    return api_error_response(
+                        StatusCode::FORBIDDEN,
+                        "SETUP_ACCESS_FORBIDDEN",
+                        "Alchemist setup does not open under this host name. Open it by \
+                         IP address (http://<server-ip>:3000/setup), or set \
+                         ALCHEMIST_SETUP_TOKEN and open /setup?token=<value>.",
+                    );
+                }
+                gate => gate,
+            }
         };
 
         match gate {
@@ -297,7 +308,9 @@ pub(crate) async fn auth_middleware(
         if state.setup_required.load(Ordering::Relaxed) && normalized_path.starts_with("/api/fs/") {
             return next.run(req).await;
         }
-        if state.setup_required.load(Ordering::Relaxed) && normalized_path == "/api/settings/bundle"
+        if state.setup_required.load(Ordering::Relaxed)
+            && normalized_path == "/api/settings/bundle"
+            && matches!(method, Method::GET | Method::HEAD)
         {
             return next.run(req).await;
         }
@@ -474,11 +487,82 @@ fn lan_gate(req: &Request, state: &AppState) -> LanGate {
         warn_ignored_forwarding_once(state, peer);
         return LanGate::RefusedUnlistedProxy;
     }
+    if forwarded_client_unknown(req, &state.trusted_proxies) {
+        return LanGate::Refused;
+    }
     if request_is_lan(req, &state.trusted_proxies) {
         LanGate::Allowed
     } else {
         LanGate::Refused
     }
+}
+
+/// Whether a trusted proxy forwarded this request but named the client in a
+/// way that cannot be read. `request_ip` then falls back to the proxy's own
+/// address, which says nothing about the client.
+fn forwarded_client_unknown(req: &Request, trusted_proxies: &[IpAddr]) -> bool {
+    let headers = req.headers();
+    let forwarded = FORWARDING_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name));
+    if !forwarded || rightmost_untrusted_forwarded_for(headers, trusted_proxies).is_some() {
+        return false;
+    }
+    let readable = |name: &str| {
+        let mut hops = headers
+            .get_all(name)
+            .iter()
+            .flat_map(|line| line.to_str().unwrap_or("?").split(','))
+            .peekable();
+        hops.peek().is_some() && hops.all(|hop| hop.trim().parse::<IpAddr>().is_ok())
+    };
+    !readable("X-Forwarded-For")
+        && !(readable("X-Real-IP") && headers.get_all("X-Real-IP").iter().count() == 1)
+}
+
+/// Whether the setup page was opened under a name of this network. A page on
+/// the internet can point its own name at a LAN address and then talk to the
+/// server from a browser in the LAN. A trusted proxy vouches for its names.
+fn setup_host_is_local(req: &Request, trusted_proxies: &[IpAddr]) -> bool {
+    let forwarded = FORWARDING_HEADERS
+        .iter()
+        .any(|name| req.headers().contains_key(*name));
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| normalize_ip(info.0.ip()));
+    if forwarded && peer.is_some_and(|peer| forwarding_trusted(peer, trusted_proxies)) {
+        return true;
+    }
+    let Some(host) = req.headers().get(header::HOST) else {
+        return true;
+    };
+    host.to_str().is_ok_and(host_name_is_local)
+}
+
+fn host_name_is_local(host: &str) -> bool {
+    const LOCAL_ENDINGS: [&str; 7] = [
+        ".local",
+        ".lan",
+        ".home",
+        ".internal",
+        ".home.arpa",
+        ".localdomain",
+        ".localhost",
+    ];
+    if host.starts_with('[') {
+        // Only an IPv6 address is written in brackets.
+        return true;
+    }
+    let name = host
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    !name.contains('.')
+        || name.parse::<IpAddr>().is_ok()
+        || LOCAL_ENDINGS.iter().any(|ending| name.ends_with(ending))
 }
 
 fn request_is_lan(req: &Request, trusted_proxies: &[IpAddr]) -> bool {

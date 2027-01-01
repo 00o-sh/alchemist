@@ -363,8 +363,8 @@ fn load_startup_config(
                 error!("Failed to load config file at {:?}: {}", config_path, e);
                 error!(
                     "Refusing to start so your existing configuration is not overwritten. \
-                     Fix the error above in {:?} (or move the file aside to run the setup \
-                     wizard) and start Alchemist again.",
+                     Fix the error above in {:?} (or move the file aside to start over with \
+                     default settings) and start Alchemist again.",
                     config_path
                 );
                 return Err(alchemist::error::AlchemistError::Config(format!(
@@ -379,6 +379,26 @@ fn load_startup_config(
 
 fn should_enter_setup_mode_for_missing_users(is_server_mode: bool, has_users: bool) -> bool {
     is_server_mode && !has_users
+}
+
+/// Subtitle files that a cancelled job left half written beside its output.
+/// Other files with this ending belong to other jobs.
+fn orphaned_sidecar_parts(output_path: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(stem)) = (output_path.parent(), output_path.file_stem()) else {
+        return Vec::new();
+    };
+    let start = format!("{}.", stem.to_string_lossy());
+    std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&start) && name.ends_with(".alchemist-part")
+        })
+        .map(|entry| entry.path())
+        .collect()
 }
 
 /// Whether the background processor should start paused, waiting for an
@@ -604,36 +624,14 @@ async fn run() -> Result<()> {
                         ),
                     }
                 }
-                // Also check for subtitle sidecar temps
-                // Pattern: output_path + ".alchemist-part"
-                // and output_path + ".N.alchemist-part"
-                let sidecar_glob = format!("{}*.alchemist-part", job.output_path);
-                // Use glob-style scan: check parent dir
-                // for files matching the pattern
-                if let Some(parent) = std::path::Path::new(&job.output_path).parent()
-                    && let Ok(entries) = std::fs::read_dir(parent)
-                {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if name.ends_with(".alchemist-part") {
-                            let path = entry.path();
-                            match std::fs::remove_file(&path) {
-                                Ok(_) => warn!(
-                                    "Removed orphaned \
-                                         subtitle sidecar: {}",
-                                    path.display()
-                                ),
-                                Err(err) => error!(
-                                    "Failed to remove \
-                                         sidecar {}: {}",
-                                    path.display(),
-                                    err
-                                ),
-                            }
+                for path in orphaned_sidecar_parts(Path::new(&job.output_path)) {
+                    match std::fs::remove_file(&path) {
+                        Ok(_) => warn!("Removed orphaned subtitle sidecar: {}", path.display()),
+                        Err(err) => {
+                            error!("Failed to remove sidecar {}: {}", path.display(), err)
                         }
                     }
                 }
-                drop(sidecar_glob);
             }
         }
         Err(err) => error!(
@@ -719,6 +717,16 @@ async fn run() -> Result<()> {
                 info!("No users found. Entering Setup Mode (Web UI).");
             }
             setup_mode = true;
+        } else if setup_mode {
+            // A lost config.toml must not let whoever comes first make a new
+            // account. The owner can still log in.
+            warn!(
+                "There is no config file at {:?}, but there is an account. Running with \
+                 the settings the database still has, and paused. Log in and check the \
+                 settings, or start with --reset-auth to run setup again.",
+                config_path
+            );
+            setup_mode = false;
         }
     } else if !has_users {
         error!(
@@ -1021,7 +1029,7 @@ async fn run() -> Result<()> {
     if should_start_paused(
         is_server_mode,
         setup_mode,
-        config.read().await.system.start_paused,
+        config.read().await.system.start_paused || !config_exists,
     ) {
         agent.pause();
     }
@@ -1861,6 +1869,24 @@ mod tests {
 
         let _ = std::fs::remove_file(config_path);
         Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_job_cleans_up_only_its_own_subtitles() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("alchemist_parts_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        for name in [
+            "Heat-alchemist.eng.srt.alchemist-part",
+            "Ronin-alchemist.eng.srt.alchemist-part",
+            "Heat-alchemist.mkv",
+        ] {
+            std::fs::write(dir.join(name), "")?;
+        }
+        assert_eq!(
+            orphaned_sidecar_parts(&dir.join("Heat-alchemist.mkv")),
+            [dir.join("Heat-alchemist.eng.srt.alchemist-part")]
+        );
+        std::fs::remove_dir_all(dir)
     }
 
     #[test]

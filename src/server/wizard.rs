@@ -82,8 +82,42 @@ pub(crate) async fn setup_status_handler(State(state): State<Arc<AppState>>) -> 
 pub(crate) async fn setup_complete_handler(
     State(state): State<Arc<AppState>>,
     axum::Json(payload): axum::Json<SetupConfig>,
-) -> impl IntoResponse {
-    if !state.setup_required.load(Ordering::Relaxed) {
+) -> axum::response::Response {
+    // In a task of its own: a browser that goes away in the middle must not
+    // leave an account behind while setup is still open.
+    let setup = async move {
+        // One at a time, or two requests could both make the first account.
+        static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _one_at_a_time = SETUP.lock().await;
+        complete_setup(state, payload).await
+    };
+    // Error answers carry the id of the request.
+    let task = match super::API_REQUEST_CONTEXT.try_with(Clone::clone) {
+        Ok(context) => tokio::spawn(super::API_REQUEST_CONTEXT.scope(context, setup)),
+        Err(_) => tokio::spawn(setup),
+    };
+    task.await.unwrap_or_else(|err| {
+        error!("Setup did not finish: {err}");
+        api_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "SETUP_FAILED",
+            "Setup did not finish. See the log for details.",
+        )
+    })
+}
+
+async fn complete_setup(state: Arc<AppState>, payload: SetupConfig) -> axum::response::Response {
+    let has_users = match state.db.has_users().await {
+        Ok(has_users) => has_users,
+        Err(err) => {
+            return api_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SETUP_USERS_LOAD_FAILED",
+                format!("Failed to look for accounts: {err}"),
+            );
+        }
+    };
+    if has_users || !state.setup_required.load(Ordering::Relaxed) {
         return api_error_response(
             StatusCode::FORBIDDEN,
             "SETUP_ALREADY_COMPLETE",

@@ -134,6 +134,21 @@ All notable changes to this project will be documented in this file.
   replace the first, whose original was already gone. The second is now skipped.
   With `replace_strategy = "keep"`, a video or subtitle file that appears during
   the encode is kept as well.
+- **A lost config.toml no longer reopens setup.** When the database has an
+  account, Alchemist starts paused with the settings the database still holds,
+  and the owner can log in. `--reset-auth` runs setup again.
+- Setup makes exactly one account, also with two requests at once or when the
+  browser goes away in the middle.
+- Setup opens only under an IP address or a local name (`tower`, `tower.local`),
+  unless a trusted proxy or `ALCHEMIST_SETUP_TOKEN` is used. It stays shut when
+  a trusted proxy does not say who the client is. During setup the settings can
+  be read but not changed.
+- An environment variable that is empty counts as not set. An empty
+  `ALCHEMIST_SETUP_TOKEN` used to be a token that anyone knows.
+- Addresses of the web UI cannot point outside its folder on Windows.
+- A logout that fails says so.
+- A webhook token cannot find out which files exist outside the library.
+- Cleaning up after a cancelled job leaves the subtitle files of other jobs.
 - **Settings saved twice in a row stay saved.** While config.toml was being
   read again after the first change, a second one could be undone.
 - **"Leave what people watch alone" is stricter.** A file that is in none of the

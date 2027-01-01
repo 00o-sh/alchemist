@@ -12,7 +12,7 @@ description: All environment variables Alchemist reads at startup.
 | `ALCHEMIST_TEMP_DIR` | data dir + `/temp` | Directory for managed temporary uploads, conversion outputs, and update staging |
 | `ALCHEMIST_CONFIG_MUTABLE` | `true` | Set `false` to block runtime config writes |
 | `ALCHEMIST_SERVER_PORT` | auto from `3000` | Require one specific HTTP port instead of falling forward when `3000` is busy |
-| `ALCHEMIST_SETUP_TOKEN` | (none) | Optional extra setup-mode guard; setup endpoints require the matching token query parameter when set |
+| `ALCHEMIST_SETUP_TOKEN` | (none) | Optional extra setup-mode guard; setup endpoints require the matching token query parameter when set. Empty counts as not set, as for every path variable |
 | `ALCHEMIST_COOKIE_SECURE` | `false` | Set `true` only behind a TLS-terminating reverse proxy so session cookies include `Secure` |
 | `ALCHEMIST_NO_PAUSE` | (unset) | Skip the Windows-style "Press Enter to exit" pause after a fatal startup error |
 | `RUST_LOG` | `info` | Log level: `info`, `debug`, `alchemist=trace` |
