@@ -14,7 +14,9 @@ use super::types::*;
 
 /// Upsert used by every enqueue path (single watcher insert and batched scan
 /// insert). Keeping it in one place ensures the `ON CONFLICT` change-detection
-/// semantics never drift between the two. Bind order:
+/// semantics never drift between the two. A job that is running is left alone: a
+/// second worker would take it. It keeps its old mtime, so the next scan still
+/// sees the change. Bind order:
 /// `(input_path, output_path, mtime_hash, source_device)`.
 const ENQUEUE_JOB_UPSERT_SQL: &str =
     "INSERT INTO jobs (input_path, output_path, status, mtime_hash, source_device, updated_at)
@@ -29,7 +31,8 @@ const ENQUEUE_JOB_UPSERT_SQL: &str =
      mtime_hash = excluded.mtime_hash,
      source_device = excluded.source_device,
      updated_at = CURRENT_TIMESTAMP
-     WHERE mtime_hash != excluded.mtime_hash OR output_path != excluded.output_path";
+     WHERE (mtime_hash != excluded.mtime_hash OR output_path != excluded.output_path)
+       AND status NOT IN ('analyzing', 'encoding', 'remuxing', 'resuming')";
 
 /// Records a file that cannot be processed (P2-63) as a skipped job. `DO
 /// NOTHING` on any conflict: its lossy display path can equal a real file's
@@ -405,7 +408,7 @@ impl Db {
             super::retry_while_busy(|| {
                 sqlx::query(
                     "UPDATE jobs SET status = ?, updated_at = CURRENT_TIMESTAMP
-                     WHERE id = ? AND archived = 0",
+                     WHERE id = ? AND archived = 0 AND status != 'cancelled'",
                 )
                 .bind(status)
                 .bind(id)
@@ -431,7 +434,7 @@ impl Db {
                     .fetch_optional(&self.pool)
                     .await?;
                 if exists.is_some() {
-                    // Row exists, just archived — not an error.
+                    // Row exists, just archived or cancelled — not an error.
                     return Ok(());
                 }
             }
@@ -1067,17 +1070,22 @@ impl Db {
             for table in [
                 "decisions",
                 "job_resume_sessions",
+                "job_resume_segments",
                 "encode_stats",
                 "job_failure_explanations",
             ] {
                 let mut delete_qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!(
-                    "DELETE FROM {table} WHERE job_id IN ("
+                    "DELETE FROM {table} WHERE job_id IN (
+                     SELECT id FROM jobs
+                     WHERE archived = 0
+                       AND status NOT IN ('analyzing', 'encoding', 'remuxing', 'resuming')
+                       AND id IN ("
                 ));
                 let mut delete_ids = delete_qb.separated(", ");
                 for id in chunk {
                     delete_ids.push_bind(id);
                 }
-                delete_ids.push_unseparated(")");
+                delete_ids.push_unseparated("))");
                 delete_qb.build().execute(&mut *tx).await?;
             }
 
@@ -1091,6 +1099,7 @@ impl Db {
                      quality_tested = 0,
                      updated_at = CURRENT_TIMESTAMP
                  WHERE archived = 0
+                   AND status NOT IN ('analyzing', 'encoding', 'remuxing', 'resuming')
                    AND id IN (",
             );
             let mut update_ids = update_qb.separated(", ");
@@ -1148,6 +1157,12 @@ impl Db {
         .execute(&mut *tx)
         .await?;
 
+        sqlx::query(
+            "DELETE FROM job_resume_segments WHERE job_id IN (SELECT id FROM jobs_to_reanalyze)",
+        )
+        .execute(&mut *tx)
+        .await?;
+
         sqlx::query("DELETE FROM encode_stats WHERE job_id IN (SELECT id FROM jobs_to_reanalyze)")
             .execute(&mut *tx)
             .await?;
@@ -1183,18 +1198,56 @@ impl Db {
         Ok(result.rows_affected())
     }
 
+    /// Whether `output` is the finished conversion of another file. Film.mkv and
+    /// Film.mp4 in one folder share an output name.
+    pub async fn output_made_by_another_job(&self, id: i64, output: &Path) -> Result<bool> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM jobs j
+             WHERE j.output_path = ? AND j.id != ?
+               AND (j.status = 'completed' OR EXISTS (
+                   SELECT 1 FROM encode_attempts a
+                   WHERE a.job_id = j.id AND a.outcome = 'completed'
+               ))
+             LIMIT 1",
+        )
+        .bind(output.to_string_lossy().as_ref())
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// Queues a job again after a failure, unless somebody did something with it
+    /// since it was read as `job`.
+    pub async fn requeue_unchanged(&self, job: &Job) -> Result<()> {
+        sqlx::query(
+            "UPDATE jobs SET status = 'queued', updated_at = CURRENT_TIMESTAMP
+             WHERE id = ? AND status = ? AND COALESCE(attempt_count, 0) = ?",
+        )
+        .bind(job.id)
+        .bind(job.status)
+        .bind(job.attempt_count)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Deletes finished jobs. Queued and running ones always stay.
     pub async fn purge_jobs_by_filter(
         &self,
         statuses: Option<Vec<JobState>>,
         archived: Option<bool>,
     ) -> Result<u64> {
-        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("DELETE FROM jobs WHERE 1=1");
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "DELETE FROM jobs
+             WHERE status IN ('completed', 'failed', 'cancelled', 'skipped')",
+        );
 
         if let Some(st) = statuses {
             if st.is_empty() {
                 // Caller asked for a status filter but supplied none we could
                 // recognise. Refuse to broaden the delete instead of falling
-                // back to WHERE 1=1, which would wipe every job in the table.
+                // back to every finished job.
                 return Ok(0);
             }
             qb.push(" AND status IN (");
@@ -3408,6 +3461,148 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_file(db_path);
+        Ok(())
+    }
+
+    async fn job_in(db: &Db, path: &str, status: JobState) -> Result<Job> {
+        db.enqueue_job(
+            Path::new(path),
+            Path::new(&format!("{path}.out")),
+            SystemTime::UNIX_EPOCH,
+        )
+        .await?;
+        let job = db
+            .get_job_by_input_path(path)
+            .await?
+            .ok_or_else(|| crate::error::AlchemistError::Unknown(path.to_string()))?;
+        db.update_job_status(job.id, status).await?;
+        Ok(job)
+    }
+
+    async fn status_of(db: &Db, id: i64) -> Result<Option<JobState>> {
+        Ok(db.get_job_by_id(id).await?.map(|job| job.status))
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_job_does_not_become_active_again() -> Result<()> {
+        let db = Db::new(":memory:").await?;
+        let job = job_in(&db, "/m/a.mkv", JobState::Cancelled).await?;
+        for active in [
+            JobState::Analyzing,
+            JobState::Encoding,
+            JobState::Remuxing,
+            JobState::Resuming,
+        ] {
+            db.update_job_status(job.id, active).await?;
+            assert_eq!(status_of(&db, job.id).await?, Some(JobState::Cancelled));
+        }
+        db.update_job_status(job.id, JobState::Queued).await?;
+        db.update_job_status(job.id, JobState::Analyzing).await?;
+        assert_eq!(status_of(&db, job.id).await?, Some(JobState::Analyzing));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reanalysis_forgets_the_old_parts_and_leaves_running_jobs_alone() -> Result<()> {
+        let db = Db::new(":memory:").await?;
+        let done = job_in(&db, "/m/done.mkv", JobState::Failed).await?;
+        let other = job_in(&db, "/m/other.mkv", JobState::Failed).await?;
+        let running = job_in(&db, "/m/running.mkv", JobState::Encoding).await?;
+        for id in [done.id, other.id, running.id] {
+            sqlx::query(
+                "INSERT INTO job_resume_segments (job_id, segment_index, start_secs, duration_secs, temp_path)
+                 VALUES (?, 0, 0, 1, 'part')",
+            )
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+        }
+        assert_eq!(db.batch_reanalyze_jobs(&[done.id, running.id]).await?, 1);
+        assert!(db.list_resume_segments(done.id).await?.is_empty());
+        assert_eq!(db.list_resume_segments(running.id).await?.len(), 1);
+        assert_eq!(status_of(&db, running.id).await?, Some(JobState::Encoding));
+
+        assert_eq!(db.reanalyze_jobs_under_path("/m").await?, 2);
+        assert!(db.list_resume_segments(other.id).await?.is_empty());
+        assert_eq!(db.list_resume_segments(running.id).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clearing_the_history_keeps_unfinished_jobs() -> Result<()> {
+        let db = Db::new(":memory:").await?;
+        let queued = job_in(&db, "/m/queued.mkv", JobState::Queued).await?;
+        let running = job_in(&db, "/m/running.mkv", JobState::Encoding).await?;
+        for (path, status) in [
+            ("/m/1.mkv", JobState::Completed),
+            ("/m/2.mkv", JobState::Failed),
+            ("/m/3.mkv", JobState::Cancelled),
+            ("/m/4.mkv", JobState::Skipped),
+        ] {
+            job_in(&db, path, status).await?;
+        }
+        let asked = Some(vec![JobState::Queued, JobState::Encoding]);
+        assert_eq!(db.purge_jobs_by_filter(asked, None).await?, 0);
+        assert_eq!(db.purge_jobs_by_filter(None, None).await?, 4);
+        assert!(status_of(&db, queued.id).await?.is_some());
+        assert!(status_of(&db, running.id).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_running_job_is_not_queued_a_second_time() -> Result<()> {
+        let db = Db::new(":memory:").await?;
+        let job = job_in(&db, "/m/a.mkv", JobState::Encoding).await?;
+        let changed = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60);
+        let enqueue = || db.enqueue_job(Path::new("/m/a.mkv"), Path::new("/m/a.mkv.out"), changed);
+        enqueue().await?;
+        assert_eq!(status_of(&db, job.id).await?, Some(JobState::Encoding));
+        // The change is still noticed once the job has ended.
+        db.update_job_status(job.id, JobState::Failed).await?;
+        enqueue().await?;
+        assert_eq!(status_of(&db, job.id).await?, Some(JobState::Queued));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_output_belongs_to_the_job_that_made_it() -> Result<()> {
+        let db = Db::new(":memory:").await?;
+        let (first, second) = (Path::new("/m/film.mkv"), Path::new("/m/film.mp4"));
+        let output = Path::new("/m/film-alchemist.mkv");
+        for input in [first, second] {
+            db.enqueue_job(input, output, SystemTime::UNIX_EPOCH)
+                .await?;
+        }
+        let id = async |path: &str| {
+            db.get_job_by_input_path(path)
+                .await
+                .map(|job| job.map(|job| job.id).unwrap_or_default())
+        };
+        let (first, second) = (id("/m/film.mkv").await?, id("/m/film.mp4").await?);
+        assert!(!db.output_made_by_another_job(second, output).await?);
+        db.update_job_status(first, JobState::Completed).await?;
+        assert!(db.output_made_by_another_job(second, output).await?);
+        assert!(!db.output_made_by_another_job(first, output).await?);
+        // Also while the first one waits to be converted again.
+        db.update_job_status(first, JobState::Queued).await?;
+        assert!(!db.output_made_by_another_job(first, output).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_is_queued_again_unless_it_changed_meanwhile() -> Result<()> {
+        let db = Db::new(":memory:").await?;
+        let id = job_in(&db, "/m/a.mkv", JobState::Failed).await?.id;
+        let seen = db.get_job_by_id(id).await?;
+        let Some(seen) = seen else {
+            return Err(crate::error::AlchemistError::Unknown("no job".to_string()));
+        };
+        db.update_job_status(id, JobState::Cancelled).await?;
+        db.requeue_unchanged(&seen).await?;
+        assert_eq!(status_of(&db, id).await?, Some(JobState::Cancelled));
+        db.update_job_status(id, JobState::Failed).await?;
+        db.requeue_unchanged(&seen).await?;
+        assert_eq!(status_of(&db, id).await?, Some(JobState::Queued));
         Ok(())
     }
 }

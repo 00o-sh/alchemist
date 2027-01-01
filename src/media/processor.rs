@@ -923,13 +923,13 @@ impl Agent {
                 // this the retry below put a job the user had just cancelled
                 // back in the queue. A job interrupted by shutdown is already
                 // queued again by the pipeline.
-                if matches!(
-                    self.db.get_job_by_id(job_id).await,
-                    Ok(Some(job)) if matches!(
+                let job = self.db.get_job_by_id(job_id).await.ok().flatten();
+                if job.as_ref().is_some_and(|job| {
+                    matches!(
                         job.status,
                         crate::db::JobState::Cancelled | crate::db::JobState::Queued
                     )
-                ) {
+                }) {
                     return Ok(());
                 }
                 // Only genuinely transient failures (transient IO, a full disk
@@ -937,7 +937,8 @@ impl Agent {
                 // (corrupt media, encoder-open, planner bug) fail fast. The
                 // pipeline already attempts a one-time CPU fallback for hardware
                 // encoder-open failures before surfacing them here.
-                if matches!(failure, JobFailure::Transient)
+                if let Some(job) = job.as_ref()
+                    && matches!(failure, JobFailure::Transient)
                     && attempts_made < MAX_TRANSIENT_ATTEMPTS
                 {
                     let backoff = transient_backoff(attempts_made);
@@ -950,11 +951,7 @@ impl Agent {
                         backoff.as_secs()
                     );
                     tokio::time::sleep(backoff).await;
-                    if let Err(e) = self
-                        .db
-                        .update_job_status(job_id, crate::db::JobState::Queued)
-                        .await
-                    {
+                    if let Err(e) = self.db.requeue_unchanged(job).await {
                         tracing::error!(job_id, "Failed to requeue transient job: {e}");
                         return Err(crate::error::AlchemistError::Unknown(format!(
                             "job {job_id} requeue failed after transient error: {e}"

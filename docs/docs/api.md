@@ -238,8 +238,8 @@ Restart all failed or cancelled jobs.
 Archive all completed jobs from the active queue.
 
 ### `POST /api/v1/jobs/clear-history`
-Archive terminal completed, failed, cancelled, and skipped
-jobs from the active table.
+Delete completed, failed, cancelled, and skipped jobs from the
+history. Queued and running jobs stay. Media files are untouched.
 
 ---
 
