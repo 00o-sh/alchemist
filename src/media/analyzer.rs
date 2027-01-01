@@ -106,6 +106,8 @@ async fn run_ffprobe(args: &[&str], path: &Path) -> Result<std::process::Output>
 /// a gigabit network.
 const TAIL_PROBE_WINDOWS_SECS: &[f64] = &[10.0, 120.0, 600.0, 1800.0];
 
+const TAIL_PROBE_END_SECS: u32 = 99_999_999;
+
 #[derive(Debug, Clone, PartialEq)]
 enum TailProbe {
     /// End of the last selected packet (seconds, container timeline) and the
@@ -226,7 +228,10 @@ fn tail_probe_args(streams: TailStreams, from_secs: f64) -> Vec<String> {
     }
     args.extend([
         "-read_intervals".to_string(),
-        format!("{from_secs:.3}%"),
+        // The end is written out on purpose, far behind any file. Without one,
+        // ffprobe 9.1 on Windows returns no packets in every second or third
+        // run, and a film that stops early then looks complete.
+        format!("{from_secs:.3}%{TAIL_PROBE_END_SECS}"),
         "-print_format".to_string(),
         "json".to_string(),
         "-show_entries".to_string(),
@@ -1567,6 +1572,14 @@ mod tests {
             video_end_secs: None,
             video_stream_index: Some(0),
             dolby_vision: None,
+        }
+    }
+
+    #[test]
+    fn a_tail_probe_says_where_it_ends() {
+        for streams in [TailStreams::Video, TailStreams::Audio] {
+            let args = tail_probe_args(streams, 10.0);
+            assert!(args.contains(&"10.000%99999999".to_string()), "{args:?}");
         }
     }
 

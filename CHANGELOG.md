@@ -129,6 +129,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- On Windows with FFmpeg 9.1, a film whose video stops before its audio could
+  pass as complete. ffprobe returned nothing in some runs, and that was taken
+  for "no audio after the video".
 - **A cancel sticks.** A job cancelled during its test clips was queued again,
   and one cancelled during its last checks was finished anyway, with its
   original deleted. Both now end as cancelled.
