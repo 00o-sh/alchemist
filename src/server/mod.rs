@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod conversion;
+mod duplicates;
 pub mod jobs;
 pub mod mcp;
 mod mcp_api;

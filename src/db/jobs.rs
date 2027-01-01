@@ -505,41 +505,17 @@ impl Db {
             .await
     }
 
+    /// Every file in the job list, for the duplicate search.
     pub async fn get_duplicate_candidates(&self) -> Result<Vec<DuplicateCandidate>> {
         timed_query("get_duplicate_candidates", || async {
-            let all_rows: Vec<DuplicateCandidate> = sqlx::query_as(
-                "SELECT id, input_path, status
+            Ok(sqlx::query_as(
+                "SELECT id, input_path, output_path, status
                      FROM jobs
                      WHERE status NOT IN ('cancelled') AND archived = 0
                      ORDER BY input_path ASC",
             )
             .fetch_all(&self.pool)
-            .await?;
-
-            let mut filename_counts: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-            for row in &all_rows {
-                let filename = Path::new(&row.input_path)
-                    .file_stem()
-                    .map(|n| n.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                if !filename.is_empty() {
-                    *filename_counts.entry(filename).or_insert(0) += 1;
-                }
-            }
-
-            let duplicates = all_rows
-                .into_iter()
-                .filter(|row| {
-                    let filename = Path::new(&row.input_path)
-                        .file_stem()
-                        .map(|n| n.to_string_lossy().to_lowercase())
-                        .unwrap_or_default();
-                    filename_counts.get(&filename).copied().unwrap_or(0) > 1
-                })
-                .collect();
-
-            Ok(duplicates)
+            .await?)
         })
         .await
     }

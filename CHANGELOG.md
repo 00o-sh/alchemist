@@ -100,6 +100,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Duplicates on the Intelligence page are real.** The list came from the job
+  history and also counted files that are long gone. It now shows only files
+  that are on disk, and finds two versions of a film in the film's own folder.
 - **A poster inside a file is no longer taken for the film.** The probe did not
   read the track flags, so a cover image larger than the picture was analyzed
   and encoded instead of the film. Default and forced flags are read again too.
