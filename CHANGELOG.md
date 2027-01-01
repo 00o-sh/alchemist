@@ -114,6 +114,9 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Each build of the fork has its own number**, such as `1.0.0-3f2a9bc`: the
+  version and the commit it was built from. About, `/api/health` and
+  `alchemist --version` show it, and the image has a tag with the same name.
 - **Dependencies.** Everything is on its newest release. `prometheus`,
   `num_cpus`, `mime_guess` and `clsx`, which had no release for over a year,
   are gone as direct dependencies. `/metrics` keeps its metric names and now

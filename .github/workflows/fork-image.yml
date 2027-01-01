@@ -1,5 +1,6 @@
 # Fork: build ghcr.io/00o-sh/alchemist from Dockerfile.fork, following
-# home-operations/containers: semver tags from VERSION plus `rolling`
+# home-operations/containers: semver tags from VERSION, one tag per build
+# (VERSION-commit, the number the app shows), plus `rolling`
 # (consumers pin the digest), amd64 only, rootless as nobody, build
 # provenance and an SBOM attested, a grype scan, and a smoke test on a
 # read-only root. The image is scanned before it is pushed, so a critical
@@ -67,6 +68,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - id: version
+        name: Number this build (VERSION-commit)
+        run: echo "full=$(tr -d '[:space:]' < VERSION)-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -82,6 +87,7 @@ jobs:
           context: .
           file: Dockerfile.fork
           platforms: linux/${{ matrix.arch }}
+          build-args: ALCHEMIST_VERSION=${{ steps.version.outputs.full }}
           load: true
           tags: alchemist:test
           cache-from: type=gha,scope=${{ matrix.arch }}
@@ -101,6 +107,15 @@ jobs:
             fi
             sleep 2
           done
+
+      - name: The app shows the number of this build
+        env:
+          EXPECTED: ${{ steps.version.outputs.full }}
+        run: |
+          set -euo pipefail
+          test "$(curl -fsS localhost:3000/api/health | jq -r .version)" = "$EXPECTED"
+          test "$(docker exec alchemist alchemist --version)" = "alchemist $EXPECTED"
+          test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' alchemist:test)" = "$EXPECTED"
 
       - name: Encoders and picture check are in the image
         env:
@@ -138,6 +153,7 @@ jobs:
           context: .
           file: Dockerfile.fork
           platforms: linux/${{ matrix.arch }}
+          build-args: ALCHEMIST_VERSION=${{ steps.version.outputs.full }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           provenance: false
           cache-from: type=gha,scope=${{ matrix.arch }}
@@ -178,6 +194,7 @@ jobs:
           v=$(tr -d "[:space:]" < VERSION)
           test -n "$v"
           echo "raw=$v" >> "$GITHUB_OUTPUT"
+          echo "full=$v-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -201,6 +218,7 @@ jobs:
             type=semver,pattern={{version}},value=${{ steps.version.outputs.raw }}
             type=semver,pattern={{major}}.{{minor}},value=${{ steps.version.outputs.raw }}
             type=semver,pattern={{major}},value=${{ steps.version.outputs.raw }}
+            type=raw,value=${{ steps.version.outputs.full }}
             type=raw,value=rolling
 
       - id: index

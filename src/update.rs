@@ -805,7 +805,9 @@ fn parse_version_key(value: &str) -> VersionKey {
     let minor = core_parts.next().unwrap_or(0);
     let patch = core_parts.next().unwrap_or(0);
 
-    let (pre_rank, pre_number) = if suffix.is_empty() {
+    // `1.0.0-3f2a9bc` is 1.0.0 or later, built from that commit.
+    let is_commit = suffix.len() >= 7 && suffix.chars().all(|ch| ch.is_ascii_hexdigit());
+    let (pre_rank, pre_number) = if suffix.is_empty() || is_commit {
         (3, 0)
     } else if suffix.contains("rc") {
         (2, first_number_in(&suffix).unwrap_or(0))
@@ -895,6 +897,18 @@ mod tests {
             "0.3.2-rc.2",
             UpdateChannel::Stable
         ));
+    }
+
+    #[test]
+    fn a_build_with_a_commit_hash_is_not_older_than_its_release() {
+        let newer = |latest: &str, current: &str| {
+            version_is_newer_for_channel(latest, current, UpdateChannel::Stable)
+        };
+        assert!(!newer("1.0.0", "1.0.0-3f2a9bc"));
+        assert!(!newer("1.0.0", "1.0.0-1234567"));
+        assert!(newer("1.0.1", "1.0.0-3f2a9bc"));
+        assert!(newer("1.0.0", "1.0.0-rc.1"));
+        assert!(newer("1.0.0", "1.0.0-beta"));
     }
 
     #[test]
