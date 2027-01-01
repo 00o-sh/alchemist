@@ -29,6 +29,7 @@ interface TranscodeSettingsPayload {
     };
     lossless_audio?: "opus" | "copy";
     queue_order?: "added" | "biggest_savings";
+    dolby_vision?: "skip" | "hdr10";
 }
 
 const FIELD_CLASS =
@@ -55,6 +56,11 @@ const PROFILE_OPTIONS: SegmentOption<TranscodeSettingsPayload["quality_profile"]
 const HDR_OPTIONS: SegmentOption<TranscodeSettingsPayload["hdr_mode"]>[] = [
     { value: "preserve", label: "Keep HDR", description: "HDR metadata and colour space are kept as they are." },
     { value: "tonemap", label: "Tonemap to SDR", description: "HDR is converted to SDR so it plays on any screen." },
+];
+
+const DOLBY_VISION_OPTIONS: SegmentOption<"skip" | "hdr10">[] = [
+    { value: "skip", label: "Leave as is", description: "Films with Dolby Vision are not converted. They are listed under skipped jobs." },
+    { value: "hdr10", label: "Convert to HDR10", description: "Films with Dolby Vision are converted and keep only their HDR10 picture. Those without one are still left alone." },
 ];
 
 function SegmentedControl<T extends string>({
@@ -447,6 +453,21 @@ export default function TranscodeSettings() {
                         {HDR_OPTIONS.find((option) => option.value === settings.hdr_mode)?.description}
                     </p>
                 </div>
+
+                {settings.hdr_mode === "preserve" && (
+                    <div className="space-y-1.5">
+                        <p id="transcode-dolby-vision-label" className="text-sm text-helios-slate">Dolby Vision</p>
+                        <SegmentedControl
+                            labelledBy="transcode-dolby-vision-label"
+                            options={DOLBY_VISION_OPTIONS}
+                            value={settings.dolby_vision ?? "skip"}
+                            onChange={(value) => setSettings({ ...settings, dolby_vision: value })}
+                        />
+                        <p className="text-[13px] text-helios-slate">
+                            {DOLBY_VISION_OPTIONS.find((option) => option.value === (settings.dolby_vision ?? "skip"))?.description}
+                        </p>
+                    </div>
+                )}
 
                 {settings.hdr_mode === "tonemap" && (
                     <div className="grid gap-4 sm:grid-cols-3">

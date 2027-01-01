@@ -380,6 +380,22 @@ pub fn decision_from_legacy(action: &str, legacy_reason: &str) -> Explanation {
             )
             .with_measured("gap_secs", json!(gap))
         }
+        "dolby_vision" => Explanation::new(
+            ExplanationCategory::Decision,
+            "dolby_vision",
+            "Dolby Vision kept",
+            "The film has Dolby Vision, which a conversion would drop, leaving plain HDR10. Alchemist leaves it as it is.".to_string(),
+            Some("To convert these films anyway, set Dolby Vision to \"Convert to HDR10\" in Settings -> Transcoding.".to_string()),
+            legacy_reason,
+        ),
+        "dolby_vision_only" => Explanation::new(
+            ExplanationCategory::Decision,
+            "dolby_vision_only",
+            "Dolby Vision without another picture",
+            "The film has Dolby Vision and no plain HDR10 picture under it. A conversion would turn its colours green and purple, so Alchemist never converts it.".to_string(),
+            Some("Replace it with a version that also has HDR10 if you want it converted.".to_string()),
+            legacy_reason,
+        ),
         "bpp_below_threshold" => Explanation::new(
             ExplanationCategory::Decision,
             "bpp_below_threshold",

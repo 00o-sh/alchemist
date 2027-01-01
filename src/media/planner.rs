@@ -80,10 +80,17 @@ impl Planner for BasicPlanner {
         } else {
             None
         };
-        let decision = match video_ends_early(metadata, runtime_secs) {
+        let mut decision = match video_ends_early(metadata, runtime_secs) {
             Some(reason) => TranscodeDecision::Skip { reason },
             None => should_transcode(analysis, &self.config, requested_codec, &container),
         };
+        // A remux copies the picture, Dolby Vision included.
+        if matches!(decision, TranscodeDecision::Transcode { .. })
+            && let Some(reason) =
+                keeps_dolby_vision(metadata, self.config.transcode.dolby_vision, hdr_mode)
+        {
+            decision = TranscodeDecision::Skip { reason };
+        }
 
         if let TranscodeDecision::Skip { reason } = &decision {
             return Ok(skip_plan(
@@ -295,6 +302,24 @@ fn video_ends_early(metadata: &MediaMetadata, runtime_secs: Option<f64>) -> Opti
         )),
         _ => Some(format!("video_ends_early|gap_secs={gap:.1}")),
     }
+}
+
+/// Why a film stays as it is for its Dolby Vision, if it does. Turning HDR into
+/// SDR gives Dolby Vision up anyway, so then only its colours matter.
+fn keeps_dolby_vision(
+    metadata: &MediaMetadata,
+    mode: crate::config::DolbyVisionMode,
+    hdr_mode: HdrMode,
+) -> Option<String> {
+    let dolby_vision = metadata.dolby_vision?;
+    let profile = dolby_vision
+        .profile
+        .map_or_else(|| "unknown".to_string(), |profile| profile.to_string());
+    if !dolby_vision.has_fallback() {
+        return Some(format!("dolby_vision_only|profile={profile}"));
+    }
+    (mode == crate::config::DolbyVisionMode::Skip && hdr_mode == HdrMode::Preserve)
+        .then(|| format!("dolby_vision|profile={profile}"))
 }
 
 fn skip_plan(
@@ -1737,6 +1762,7 @@ mod tests {
                 video_end_gap_secs: None,
                 video_end_secs: None,
                 video_stream_index: Some(0),
+                dolby_vision: None,
             },
             warnings: Vec::new(),
             confidence: AnalysisConfidence::High,
@@ -2109,6 +2135,54 @@ mod tests {
             metadata.video_end_gap_secs = gap;
             assert_eq!(video_ends_early(&metadata, None), None, "gap {gap:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_dolby_vision_film_is_converted_only_when_asked_and_possible() -> anyhow::Result<()> {
+        use crate::config::DolbyVisionMode::{Hdr10, Skip};
+        use crate::media::pipeline::DolbyVision;
+        let dv = |profile, compatibility| {
+            Some(DolbyVision {
+                profile: Some(profile),
+                compatibility,
+            })
+        };
+        for (dolby_vision, mode, expected) in [
+            (None, Skip, None),
+            (dv(8, Some(1)), Skip, Some("dolby_vision")),
+            (dv(7, Some(6)), Skip, Some("dolby_vision")),
+            (
+                Some(DolbyVision::default()),
+                Skip,
+                Some("dolby_vision_only"),
+            ),
+            (dv(8, Some(1)), Hdr10, None),
+            (dv(7, None), Hdr10, None),
+            (dv(5, Some(0)), Hdr10, Some("dolby_vision_only")),
+            (dv(5, None), Hdr10, Some("dolby_vision_only")),
+            (dv(5, Some(0)), Skip, Some("dolby_vision_only")),
+        ] {
+            let mut config = config();
+            config.transcode.dolby_vision = mode;
+            let mut source = analysis();
+            source.metadata.dolby_vision = dolby_vision;
+            let plan = BasicPlanner::new(std::sync::Arc::new(config), None)
+                .plan(&source, Path::new("/films/out.mkv"), None)
+                .await?;
+            let code = match &plan.decision {
+                TranscodeDecision::Skip { reason } => {
+                    Some(crate::explanations::decision_from_legacy("skip", reason).code)
+                }
+                _ => None,
+            };
+            assert_eq!(
+                code.as_deref(),
+                expected,
+                "{dolby_vision:?} with {mode:?}: {:?}",
+                plan.decision
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

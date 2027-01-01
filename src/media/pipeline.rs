@@ -63,6 +63,30 @@ pub struct MediaMetadata {
     /// the first video stream that is not an attached picture (`0:V:0`).
     #[serde(default)]
     pub video_stream_index: Option<usize>,
+    /// Set when the video carries Dolby Vision.
+    #[serde(default)]
+    pub dolby_vision: Option<DolbyVision>,
+}
+
+/// What the Dolby Vision configuration record of a video says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DolbyVision {
+    /// 5, 7 or 8 in practice. None when the record names no profile.
+    pub profile: Option<u8>,
+    /// What a player without Dolby Vision sees: 0 nothing usable, 1 and 6
+    /// HDR10, 2 SDR, 4 HLG. None when not recorded.
+    pub compatibility: Option<u8>,
+}
+
+impl DolbyVision {
+    /// Whether the picture has the right colours without Dolby Vision. Profile
+    /// 5 has its own colour format, which reads as green and purple otherwise.
+    pub fn has_fallback(&self) -> bool {
+        match self.compatibility {
+            Some(id) => id != 0,
+            None => matches!(self.profile, Some(7 | 8)),
+        }
+    }
 }
 
 impl MediaMetadata {
@@ -4547,6 +4571,7 @@ mod tests {
             video_end_gap_secs: None,
             video_end_secs: None,
             video_stream_index: Some(0),
+            dolby_vision: None,
         };
         (plan, metadata)
     }
@@ -4613,6 +4638,7 @@ mod tests {
             duration_secs: duration,
             video_end_secs: video_end,
             video_stream_index: Some(0),
+            dolby_vision: None,
             ..fixture.clone()
         };
 
@@ -4739,6 +4765,7 @@ mod tests {
             duration_secs: 30.0,
             video_end_secs: Some(20.0),
             video_stream_index: Some(0),
+            dolby_vision: None,
             ..fixture
         };
         let (_session, segments) = pipeline
@@ -5928,6 +5955,7 @@ mod tests {
             video_end_gap_secs: None,
             video_end_secs: None,
             video_stream_index: Some(0),
+            dolby_vision: None,
         };
 
         pipeline
@@ -6964,6 +6992,7 @@ mod tests {
             video_end_gap_secs: None,
             video_end_secs: None,
             video_stream_index: Some(0),
+            dolby_vision: None,
         };
         let result = ExecutionResult {
             requested_codec: crate::config::OutputCodec::H264,
@@ -7114,6 +7143,7 @@ mod tests {
             video_end_gap_secs: None,
             video_end_secs: None,
             video_stream_index: Some(0),
+            dolby_vision: None,
         };
 
         pipeline
@@ -7285,6 +7315,7 @@ mod tests {
             video_end_gap_secs: None,
             video_end_secs: None,
             video_stream_index: Some(0),
+            dolby_vision: None,
         };
         let result = ExecutionResult {
             requested_codec: crate::config::OutputCodec::H264,

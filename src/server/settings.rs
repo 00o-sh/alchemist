@@ -53,6 +53,9 @@ pub(crate) struct TranscodeSettingsPayload {
     /// Left as it is when omitted.
     #[serde(default)]
     pub(crate) queue_order: Option<crate::config::QueueOrder>,
+    /// Left as it is when omitted.
+    #[serde(default)]
+    pub(crate) dolby_vision: Option<crate::config::DolbyVisionMode>,
     /// 0 for no limit. Omitted: the saved value is kept.
     #[serde(default)]
     pub(crate) max_source_height: Option<u32>,
@@ -79,6 +82,7 @@ pub(crate) async fn get_transcode_settings_handler(
         stream_rules: config.transcode.stream_rules.clone(),
         lossless_audio: Some(config.transcode.lossless_audio),
         queue_order: Some(config.transcode.queue_order),
+        dolby_vision: Some(config.transcode.dolby_vision),
         max_source_height: Some(config.transcode.max_source_height),
     })
 }
@@ -112,6 +116,9 @@ pub(crate) async fn update_transcode_settings_handler(
     }
     if let Some(queue_order) = payload.queue_order {
         next_config.transcode.queue_order = queue_order;
+    }
+    if let Some(dolby_vision) = payload.dolby_vision {
+        next_config.transcode.dolby_vision = dolby_vision;
     }
     if let Some(max_source_height) = payload.max_source_height {
         next_config.transcode.max_source_height = max_source_height;

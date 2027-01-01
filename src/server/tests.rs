@@ -363,6 +363,7 @@ fn sample_transcode_payload() -> TranscodeSettingsPayload {
         stream_rules: crate::config::StreamRules::default(),
         lossless_audio: None,
         queue_order: None,
+        dolby_vision: None,
         max_source_height: None,
     }
 }
@@ -397,6 +398,7 @@ fn sample_media_analysis(path: &Path) -> crate::media::pipeline::MediaAnalysis {
             video_end_gap_secs: None,
             video_end_secs: None,
             video_stream_index: Some(0),
+            dolby_vision: None,
         },
         warnings: Vec::new(),
         confidence: crate::media::pipeline::AnalysisConfidence::High,
@@ -5981,6 +5983,7 @@ async fn mcp_settings_update_merges_into_the_saved_settings()
         "alchemist_update_transcode_settings",
         json!({ "changes": {
             "queue_order": "biggest_savings",
+            "dolby_vision": "hdr10",
             "lossless_audio": "copy",
             "stream_rules": { "keep_subtitle_languages": ["eng"] }
         } }),
@@ -5992,6 +5995,10 @@ async fn mcp_settings_update_merges_into_the_saved_settings()
         assert_eq!(
             config.transcode.queue_order,
             crate::config::QueueOrder::BiggestSavings
+        );
+        assert_eq!(
+            config.transcode.dolby_vision,
+            crate::config::DolbyVisionMode::Hdr10
         );
         assert_eq!(
             config.transcode.lossless_audio,
