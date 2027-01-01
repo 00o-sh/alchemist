@@ -452,10 +452,13 @@ pub struct TranscodeConfig {
     /// Which queued file is encoded next.
     #[serde(default)]
     pub queue_order: QueueOrder,
-    /// Leave films and shows alone that somebody played in the last 12 months,
-    /// as Tautulli knows it. They stay queued until this is off again.
+    /// Leave shows alone of which somebody played an episode in the last 12
+    /// months, as Tautulli knows it. They stay queued until this is off again.
     #[serde(default)]
-    pub leave_watched: bool,
+    pub leave_watched_shows: bool,
+    /// The same for films.
+    #[serde(default)]
+    pub leave_watched_movies: bool,
     #[serde(default)]
     pub dolby_vision: DolbyVisionMode,
 }
@@ -543,15 +546,24 @@ pub enum QueueOrder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueRule {
     pub order: QueueOrder,
-    pub leave_watched: bool,
+    pub leave_watched_shows: bool,
+    pub leave_watched_movies: bool,
 }
 
 impl From<QueueOrder> for QueueRule {
     fn from(order: QueueOrder) -> Self {
         Self {
             order,
-            leave_watched: false,
+            leave_watched_shows: false,
+            leave_watched_movies: false,
         }
+    }
+}
+
+impl QueueRule {
+    /// Whether some queued files are left alone because people watch them.
+    pub fn leaves_watched(&self) -> bool {
+        self.leave_watched_shows || self.leave_watched_movies
     }
 }
 
@@ -559,13 +571,14 @@ impl TranscodeConfig {
     pub fn queue_rule(&self) -> QueueRule {
         QueueRule {
             order: self.queue_order,
-            leave_watched: self.leave_watched,
+            leave_watched_shows: self.leave_watched_shows,
+            leave_watched_movies: self.leave_watched_movies,
         }
     }
 
     /// Whether the queue depends on what Tautulli knows.
     pub fn needs_watch_history(&self) -> bool {
-        self.leave_watched || self.queue_order == QueueOrder::UnwatchedFirst
+        self.queue_rule().leaves_watched() || self.queue_order == QueueOrder::UnwatchedFirst
     }
 }
 
@@ -1276,7 +1289,8 @@ impl Default for Config {
                 max_source_height: 0,
                 lossless_audio: LosslessAudioMode::Opus,
                 queue_order: QueueOrder::Added,
-                leave_watched: false,
+                leave_watched_shows: false,
+                leave_watched_movies: false,
                 dolby_vision: DolbyVisionMode::Skip,
             },
             hardware: HardwareConfig {
@@ -1469,8 +1483,10 @@ impl Config {
 
         // Without Tautulli nothing would ever be known, and the queue would stand
         // still without a word.
-        if self.transcode.leave_watched && self.integrations.tautulli.is_none() {
-            anyhow::bail!("transcode.leave_watched needs [integrations.tautulli]");
+        if self.transcode.queue_rule().leaves_watched() && self.integrations.tautulli.is_none() {
+            anyhow::bail!(
+                "transcode.leave_watched_shows and leave_watched_movies need [integrations.tautulli]"
+            );
         }
 
         for entry in &self.scanner.exclude_paths {
@@ -1751,7 +1767,7 @@ mod tests {
     #[test]
     fn leaving_watched_files_alone_needs_tautulli() {
         let mut config = Config::default();
-        config.transcode.leave_watched = true;
+        config.transcode.leave_watched_shows = true;
         assert!(config.validate().is_err());
         config.integrations.tautulli = Some(TautulliConnection {
             url: "http://tautulli:8181".to_string(),

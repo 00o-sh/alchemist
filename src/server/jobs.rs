@@ -829,7 +829,7 @@ pub(crate) struct JobDetailResponse {
     decision_explanation: Option<Explanation>,
     failure_explanation: Option<Explanation>,
     queue_position: Option<u32>,
-    /// Queued, but left alone because people watch it (`leave_watched`), or
+    /// Queued, but left alone because people watch it (`leave_watched_*`), or
     /// because that is not known yet.
     left_for_viewers: bool,
 }
@@ -939,7 +939,7 @@ pub(crate) async fn get_job_detail_handler(
     let (queue_position, left_for_viewers) = if job.status == JobState::Queued {
         let queue = state.config.read().await.transcode.queue_rule();
         match state.db.get_queue_position(id, queue).await {
-            Ok(position) => (position, queue.leave_watched && position.is_none()),
+            Ok(position) => (position, queue.leaves_watched() && position.is_none()),
             Err(err) => {
                 return api_error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,

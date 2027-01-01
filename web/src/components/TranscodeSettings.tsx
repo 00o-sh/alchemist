@@ -29,7 +29,8 @@ interface TranscodeSettingsPayload {
     };
     lossless_audio?: "opus" | "copy";
     queue_order?: "added" | "biggest_savings" | "unwatched_first";
-    leave_watched?: boolean;
+    leave_watched_shows?: boolean;
+    leave_watched_movies?: boolean;
     dolby_vision?: "skip" | "hdr10";
 }
 
@@ -387,10 +388,17 @@ export default function TranscodeSettings() {
                 </div>
 
                 <ToggleRow
-                    title="Leave what people watch alone"
-                    body="Films and shows that somebody played in the last 12 months stay as they are and wait in the queue until this is off. Needs Tautulli."
-                    checked={settings.leave_watched ?? false}
-                    onChange={(checked) => setSettings({ ...settings, leave_watched: checked })}
+                    title="Leave shows people watch alone"
+                    body="A show of which somebody played an episode in the last 12 months stays as it is and waits in the queue until this is off. Needs Tautulli."
+                    checked={settings.leave_watched_shows ?? false}
+                    onChange={(checked) => setSettings({ ...settings, leave_watched_shows: checked })}
+                />
+
+                <ToggleRow
+                    title="Leave movies people watch alone"
+                    body="The same for movies that somebody played in the last 12 months. Needs Tautulli."
+                    checked={settings.leave_watched_movies ?? false}
+                    onChange={(checked) => setSettings({ ...settings, leave_watched_movies: checked })}
                 />
 
                 <div className="space-y-1.5">

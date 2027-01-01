@@ -55,7 +55,10 @@ pub(crate) struct TranscodeSettingsPayload {
     pub(crate) queue_order: Option<crate::config::QueueOrder>,
     /// Left as it is when omitted.
     #[serde(default)]
-    pub(crate) leave_watched: Option<bool>,
+    pub(crate) leave_watched_shows: Option<bool>,
+    /// Left as it is when omitted.
+    #[serde(default)]
+    pub(crate) leave_watched_movies: Option<bool>,
     /// Left as it is when omitted.
     #[serde(default)]
     pub(crate) dolby_vision: Option<crate::config::DolbyVisionMode>,
@@ -85,7 +88,8 @@ pub(crate) async fn get_transcode_settings_handler(
         stream_rules: config.transcode.stream_rules.clone(),
         lossless_audio: Some(config.transcode.lossless_audio),
         queue_order: Some(config.transcode.queue_order),
-        leave_watched: Some(config.transcode.leave_watched),
+        leave_watched_shows: Some(config.transcode.leave_watched_shows),
+        leave_watched_movies: Some(config.transcode.leave_watched_movies),
         dolby_vision: Some(config.transcode.dolby_vision),
         max_source_height: Some(config.transcode.max_source_height),
     })
@@ -121,8 +125,11 @@ pub(crate) async fn update_transcode_settings_handler(
     if let Some(queue_order) = payload.queue_order {
         next_config.transcode.queue_order = queue_order;
     }
-    if let Some(leave_watched) = payload.leave_watched {
-        next_config.transcode.leave_watched = leave_watched;
+    if let Some(leave) = payload.leave_watched_shows {
+        next_config.transcode.leave_watched_shows = leave;
+    }
+    if let Some(leave) = payload.leave_watched_movies {
+        next_config.transcode.leave_watched_movies = leave;
     }
     if let Some(dolby_vision) = payload.dolby_vision {
         next_config.transcode.dolby_vision = dolby_vision;
