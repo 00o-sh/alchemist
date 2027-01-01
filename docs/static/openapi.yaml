@@ -508,6 +508,75 @@ paths:
           $ref: "#/components/responses/Accepted"
         default:
           $ref: "#/components/responses/Problem"
+  /api/v1/arr/files:
+    get:
+      summary: List converted files with what Radarr or Sonarr has for them
+      parameters:
+        - name: search
+          in: query
+          schema:
+            type: string
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+      responses:
+        "200":
+          description: The quality of each file there, and the name it would get
+        default:
+          $ref: "#/components/responses/Problem"
+  /api/v1/arr/rename:
+    post:
+      summary: Have Radarr and Sonarr rename converted files
+      description: |
+        Runs in the background. Files whose original is still there are left
+        out. Without `job_ids`, every converted file is looked at.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                job_ids:
+                  type: array
+                  items:
+                    type: integer
+      responses:
+        "202":
+          $ref: "#/components/responses/Accepted"
+        default:
+          $ref: "#/components/responses/Problem"
+  /api/v1/arr/quality:
+    post:
+      summary: Set the quality Radarr or Sonarr has for converted files
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [job_ids, quality]
+              properties:
+                job_ids:
+                  type: array
+                  items:
+                    type: integer
+                quality:
+                  type: string
+                  description: Its name in Radarr or Sonarr, such as Remux-2160p
+      responses:
+        "200":
+          description: How many files were changed
+        default:
+          $ref: "#/components/responses/Problem"
   /api/v1/trash:
     get:
       summary: List replaced originals that wait to be deleted

@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Radarr and Sonarr over the API and MCP.** `arr_files` lists the converted
+  files with the quality and the name each would get there, `arr_rename` has
+  them renamed (also those converted before renaming was on), and `arr_quality`
+  corrects a wrong quality.
 - **Extra encodes on the processor, in the settings.** Settings → Hardware has
   an option for what `cpu_lane_jobs` did in config.toml only: encode films on
   the processor while the GPU works through its own. Off by default.

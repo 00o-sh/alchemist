@@ -6044,6 +6044,95 @@ async fn a_restored_original_is_not_converted_again()
 }
 
 #[tokio::test]
+async fn converted_files_are_renamed_by_radarr()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let film = crate::integrations::tests::film_folder()?;
+    let (integrations, asked) = crate::integrations::tests::radarr(film.clone(), false).await?;
+    let (state, app, config_path, db_path) =
+        build_test_app(false, 8, |config| config.integrations = integrations).await?;
+    let token = create_session(state.db.as_ref()).await?;
+    let original = film.join("original.mkv");
+    std::fs::write(&original, "film")?;
+    let converted = film.join("old HEVC.mkv");
+    state
+        .db
+        .enqueue_job(&original, &converted, std::time::SystemTime::UNIX_EPOCH)
+        .await?;
+    state
+        .db
+        .update_job_status(1, crate::db::JobState::Completed)
+        .await?;
+
+    let rename = async || {
+        app.clone()
+            .oneshot(auth_json_request(
+                Method::POST,
+                "/api/v1/arr/rename",
+                &token,
+                json!({}),
+            ))
+            .await
+    };
+    let looking_at =
+        async |response: Response| -> std::result::Result<_, axum::Error> {
+            let body = to_bytes(response.into_body(), usize::MAX).await?;
+            Ok(serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default()["looking_at"]
+            .clone())
+        };
+    let files = async || -> std::result::Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let response = app
+            .clone()
+            .oneshot(auth_request(
+                Method::GET,
+                "/api/v1/arr/files?search=hevc",
+                &token,
+                Body::empty(),
+            ))
+            .await?;
+        Ok(serde_json::from_slice(
+            &to_bytes(response.into_body(), usize::MAX).await?,
+        )?)
+    };
+
+    // The original is there: it may still be needed.
+    let response = rename().await?;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(looking_at(response).await?, 0);
+    let listed = files().await?;
+    assert_eq!(listed["files"][0]["original_is_there"], true);
+    assert_eq!(listed["files"][0]["quality"], "WEBDL-2160p");
+    assert_eq!(listed["files"][0]["new_name"], "new AV1.mkv");
+
+    std::fs::remove_file(&original)?;
+    let mut started = false;
+    for _ in 0..100 {
+        let response = rename().await?;
+        if response.status() == StatusCode::ACCEPTED {
+            assert_eq!(looking_at(response).await?, 1);
+            started = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(started);
+    let renamed = film.join("new AV1.mkv");
+    for _ in 0..200 {
+        let job = state.db.get_job_by_id(1).await?;
+        if job.is_some_and(|job| std::path::Path::new(&job.output_path) == renamed) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let job = state.db.get_job_by_id(1).await?.ok_or("no job")?;
+    assert_eq!(std::path::Path::new(&job.output_path), renamed);
+    assert_eq!(asked.lock().map(|asked| asked.len()).unwrap_or(0), 1);
+
+    std::fs::remove_dir_all(film)?;
+    cleanup_paths(&[config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn mcp_settings_update_merges_into_the_saved_settings()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (state, app, config_path, db_path) = build_test_app(false, 8, |config| {
