@@ -118,6 +118,8 @@ pub struct JobSlot {
     encoder: Option<OwnedSemaphorePermit>,
     finisher: Option<OwnedSemaphorePermit>,
     encoded_at: Option<Instant>,
+    /// The encode time, when it is not the time since this job started.
+    encode_secs: Option<f64>,
 }
 
 impl JobSlot {
@@ -128,6 +130,7 @@ impl JobSlot {
             encoder: None,
             finisher: None,
             encoded_at: None,
+            encode_secs: None,
         }
     }
 
@@ -194,8 +197,16 @@ impl JobSlot {
         }
     }
 
+    /// Sets the encode time of a job that began before a restart.
+    pub fn set_encode_secs(&mut self, encode_secs: f64) {
+        self.encode_secs = Some(encode_secs);
+    }
+
     /// Seconds from `start` to the last encoded frame, or until now.
     pub fn encode_secs(&self, start: Instant) -> f64 {
+        if let Some(encode_secs) = self.encode_secs {
+            return encode_secs;
+        }
         self.encoded_at
             .unwrap_or_else(Instant::now)
             .saturating_duration_since(start)

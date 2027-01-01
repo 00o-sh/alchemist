@@ -639,6 +639,24 @@ pub struct Pipeline {
     cpu_lane: bool,
 }
 
+/// How long all parts took to encode, from the length and encode time of each.
+/// 0 when no part has a time.
+fn whole_encode_secs(parts: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let (mut length, mut timed_length, mut encode_secs) = (0.0, 0.0, 0.0);
+    for (part_length, part_secs) in parts {
+        length += part_length;
+        if part_secs > 0.0 {
+            timed_length += part_length;
+            encode_secs += part_secs;
+        }
+    }
+    if timed_length > 0.0 {
+        encode_secs * length / timed_length
+    } else {
+        0.0
+    }
+}
+
 /// How a segmented encode ended.
 enum SegmentedEncode {
     Finished(ExecutionResult),
@@ -1629,6 +1647,7 @@ impl Pipeline {
                 metadata.duration_secs,
             ));
 
+        let started = Instant::now();
         let result = self
             .orchestrator
             .transcode_media(crate::orchestrator::TranscodeRequest {
@@ -1647,6 +1666,13 @@ impl Pipeline {
 
         match result {
             Ok(()) => {
+                self.db
+                    .set_resume_segment_encode_secs(
+                        job.id,
+                        segment.segment_index,
+                        started.elapsed().as_secs_f64(),
+                    )
+                    .await?;
                 self.db
                     .set_resume_segment_status(
                         job.id,
@@ -2009,10 +2035,16 @@ impl Pipeline {
             return Err(crate::error::AlchemistError::Cancelled);
         }
 
-        let completed_segments = self
-            .db
-            .list_resume_segments(job.id)
-            .await?
+        let stored_segments = self.db.list_resume_segments(job.id).await?;
+        if pending_segments.len() < segments.len() {
+            // Parts of it were encoded before a restart.
+            slot.set_encode_secs(whole_encode_secs(
+                stored_segments
+                    .iter()
+                    .map(|segment| (segment.duration_secs, segment.encode_secs)),
+            ));
+        }
+        let completed_segments = stored_segments
             .into_iter()
             .map(|segment| ResumeSegment {
                 segment_index: segment.segment_index,
@@ -4706,6 +4738,7 @@ mod tests {
             job_id: 1,
             segment_index,
             start_secs,
+            encode_secs: 0.0,
             duration_secs,
             temp_path: format!("segment-{segment_index:05}.mkv"),
             status: RESUME_SEGMENT_STATUS_COMPLETED.to_string(),
@@ -6584,6 +6617,16 @@ mod tests {
     }
 
     #[test]
+    fn the_time_of_a_resumed_encode_covers_every_part() {
+        let whole = |parts: &[(f64, f64)]| whole_encode_secs(parts.iter().copied());
+        assert_eq!(whole(&[(600.0, 200.0), (300.0, 100.0)]), 300.0);
+        // Parts from before times were kept: as fast as the others.
+        assert_eq!(whole(&[(600.0, 0.0), (300.0, 100.0)]), 300.0);
+        assert_eq!(whole(&[(600.0, 0.0), (300.0, 0.0)]), 0.0, "not known");
+        assert_eq!(whole(&[]), 0.0);
+    }
+
+    #[test]
     fn better_quality_goes_down_and_stops() {
         let value = |crf: u8, offset: u8| match better_quality(&cpu_h264_plan(crf), offset) {
             Some(RateControl::Crf { value }) => Some(value),
@@ -7539,6 +7582,11 @@ mod tests {
             .await?;
         let first_segment_mtime = std::fs::metadata(&segments[0].temp_path)?.modified()?;
 
+        assert!(db.list_resume_segments(job.id).await?[0].encode_secs > 0.0);
+        db.set_resume_segment_encode_secs(job.id, 0, 500.0).await?;
+
+        let mut slot = JobSlot::unlimited();
+        let resumed_at = std::time::Instant::now();
         let temp_output = temp_output_path_for(&output, job.id);
         let result = pipeline
             .execute_resumable_transcode(
@@ -7547,7 +7595,7 @@ mod tests {
                 &analysis.metadata,
                 &temp_output,
                 None,
-                &mut JobSlot::unlimited(),
+                &mut slot,
             )
             .await?;
         assert!(result.is_some());
@@ -7555,6 +7603,11 @@ mod tests {
         assert_eq!(
             std::fs::metadata(&segments[0].temp_path)?.modified()?,
             first_segment_mtime
+        );
+
+        assert!(
+            slot.encode_secs(resumed_at) > 500.0,
+            "the part from before the restart counts"
         );
 
         let segments = db.list_resume_segments(job.id).await?;

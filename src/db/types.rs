@@ -321,6 +321,8 @@ pub struct JobResumeSegment {
     pub segment_index: i64,
     pub start_secs: f64,
     pub duration_secs: f64,
+    /// How long it took to encode. 0 when not known.
+    pub encode_secs: f64,
     pub temp_path: String,
     pub status: String,
     pub attempt_count: i32,

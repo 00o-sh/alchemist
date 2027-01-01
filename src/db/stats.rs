@@ -231,7 +231,7 @@ impl Db {
                 "SELECT CAST({WORK} AS REAL), e.encode_time_seconds
                  FROM encode_stats e
                  JOIN jobs j ON j.id = e.job_id
-                 WHERE e.encode_time_seconds > 0
+                 WHERE e.encode_time_seconds > 0 AND e.encode_speed < 200
                  ORDER BY e.created_at DESC
                  LIMIT ?"
             )))
@@ -927,6 +927,18 @@ mod tests {
         assert_eq!(estimate.remaining_jobs, 3);
         assert_eq!(estimate.sample_size, 2);
         assert_eq!(estimate.est_seconds_remaining, Some(45));
+
+        // Older versions noted only the time since a restart: not a real speed.
+        sqlx::query(
+            "UPDATE encode_stats SET encode_speed = 97646.0 WHERE encode_time_seconds = 20.0",
+        )
+        .execute(&db.pool)
+        .await?;
+        let estimate = db.get_queue_eta_estimate(2, 20).await?;
+        assert_eq!(estimate.sample_size, 1);
+        sqlx::query("UPDATE encode_stats SET encode_speed = 1.0")
+            .execute(&db.pool)
+            .await?;
 
         // With known sizes: 10 s per unit of work, and one job is four units.
         for (index, height) in [(0, 200), (1, 400), (2, 800), (3, 200), (4, 200)] {
