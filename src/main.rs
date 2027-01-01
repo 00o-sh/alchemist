@@ -556,141 +556,145 @@ async fn run() -> Result<()> {
         db_start.elapsed().as_millis()
     );
 
-    let interrupted_jobs = {
-        let mut jobs = Vec::new();
-        match db.get_jobs_by_status(db::JobState::Encoding).await {
-            Ok(mut encoding_jobs) => jobs.append(&mut encoding_jobs),
-            Err(err) => error!("Failed to load interrupted encoding jobs: {}", err),
-        }
-        match db.get_jobs_by_status(db::JobState::Remuxing).await {
-            Ok(mut remuxing_jobs) => jobs.append(&mut remuxing_jobs),
-            Err(err) => error!("Failed to load interrupted remuxing jobs: {}", err),
-        }
-        match db.get_jobs_by_status(db::JobState::Resuming).await {
-            Ok(mut resuming_jobs) => jobs.append(&mut resuming_jobs),
-            Err(err) => error!("Failed to load interrupted resuming jobs: {}", err),
-        }
-        match db.get_jobs_by_status(db::JobState::Analyzing).await {
-            Ok(mut analyzing_jobs) => jobs.append(&mut analyzing_jobs),
-            Err(err) => error!("Failed to load interrupted analyzing jobs: {}", err),
-        }
-        jobs
-    };
-
-    match db.reset_interrupted_jobs().await {
-        Ok(count) if count > 0 => {
-            warn!("{} interrupted jobs reset to queued", count);
-            for job in interrupted_jobs {
-                let has_resume_session =
-                    db.get_resume_session(job.id).await.ok().flatten().is_some();
-                if has_resume_session {
-                    continue;
-                }
-                let temp_path = orphaned_temp_output_path(&job.output_path, job.id);
-                if std::fs::metadata(&temp_path).is_ok() {
-                    match std::fs::remove_file(&temp_path) {
-                        Ok(_) => warn!("Removed orphaned temp file: {}", temp_path.display()),
-                        Err(err) => error!(
-                            "Failed to remove orphaned temp file {}: {}",
-                            temp_path.display(),
-                            err
-                        ),
-                    }
-                }
+    // `--mcp` runs beside a server that works on the same database. What is
+    // running there must not count as left over from a crash.
+    if !args.mcp {
+        let interrupted_jobs = {
+            let mut jobs = Vec::new();
+            match db.get_jobs_by_status(db::JobState::Encoding).await {
+                Ok(mut encoding_jobs) => jobs.append(&mut encoding_jobs),
+                Err(err) => error!("Failed to load interrupted encoding jobs: {}", err),
             }
-        }
-        Ok(_) => {}
-        Err(err) => error!("Failed to reset interrupted jobs: {}", err),
-    }
+            match db.get_jobs_by_status(db::JobState::Remuxing).await {
+                Ok(mut remuxing_jobs) => jobs.append(&mut remuxing_jobs),
+                Err(err) => error!("Failed to load interrupted remuxing jobs: {}", err),
+            }
+            match db.get_jobs_by_status(db::JobState::Resuming).await {
+                Ok(mut resuming_jobs) => jobs.append(&mut resuming_jobs),
+                Err(err) => error!("Failed to load interrupted resuming jobs: {}", err),
+            }
+            match db.get_jobs_by_status(db::JobState::Analyzing).await {
+                Ok(mut analyzing_jobs) => jobs.append(&mut analyzing_jobs),
+                Err(err) => error!("Failed to load interrupted analyzing jobs: {}", err),
+            }
+            jobs
+        };
 
-    // Also clean up any temp files left by cancelled jobs
-    // (process was killed before runtime cleanup could run)
-    match db.get_jobs_by_status(db::JobState::Cancelled).await {
-        Ok(cancelled_jobs) => {
-            for job in cancelled_jobs {
-                let temp_path = orphaned_temp_output_path(&job.output_path, job.id);
-                if std::fs::metadata(&temp_path).is_ok() {
-                    match std::fs::remove_file(&temp_path) {
-                        Ok(_) => warn!(
-                            "Removed orphaned temp file \
-                             from cancelled job: {}",
-                            temp_path.display()
-                        ),
-                        Err(err) => error!(
-                            "Failed to remove cancelled \
-                             job temp file {}: {}",
-                            temp_path.display(),
-                            err
-                        ),
+        match db.reset_interrupted_jobs().await {
+            Ok(count) if count > 0 => {
+                warn!("{} interrupted jobs reset to queued", count);
+                for job in interrupted_jobs {
+                    let has_resume_session =
+                        db.get_resume_session(job.id).await.ok().flatten().is_some();
+                    if has_resume_session {
+                        continue;
                     }
-                }
-                for path in orphaned_sidecar_parts(Path::new(&job.output_path)) {
-                    match std::fs::remove_file(&path) {
-                        Ok(_) => warn!("Removed orphaned subtitle sidecar: {}", path.display()),
-                        Err(err) => {
-                            error!("Failed to remove sidecar {}: {}", path.display(), err)
+                    let temp_path = orphaned_temp_output_path(&job.output_path, job.id);
+                    if std::fs::metadata(&temp_path).is_ok() {
+                        match std::fs::remove_file(&temp_path) {
+                            Ok(_) => warn!("Removed orphaned temp file: {}", temp_path.display()),
+                            Err(err) => error!(
+                                "Failed to remove orphaned temp file {}: {}",
+                                temp_path.display(),
+                                err
+                            ),
                         }
                     }
                 }
             }
+            Ok(_) => {}
+            Err(err) => error!("Failed to reset interrupted jobs: {}", err),
         }
-        Err(err) => error!(
-            "Failed to load cancelled jobs for \
+
+        // Also clean up any temp files left by cancelled jobs
+        // (process was killed before runtime cleanup could run)
+        match db.get_jobs_by_status(db::JobState::Cancelled).await {
+            Ok(cancelled_jobs) => {
+                for job in cancelled_jobs {
+                    let temp_path = orphaned_temp_output_path(&job.output_path, job.id);
+                    if std::fs::metadata(&temp_path).is_ok() {
+                        match std::fs::remove_file(&temp_path) {
+                            Ok(_) => warn!(
+                                "Removed orphaned temp file \
+                             from cancelled job: {}",
+                                temp_path.display()
+                            ),
+                            Err(err) => error!(
+                                "Failed to remove cancelled \
+                             job temp file {}: {}",
+                                temp_path.display(),
+                                err
+                            ),
+                        }
+                    }
+                    for path in orphaned_sidecar_parts(Path::new(&job.output_path)) {
+                        match std::fs::remove_file(&path) {
+                            Ok(_) => warn!("Removed orphaned subtitle sidecar: {}", path.display()),
+                            Err(err) => {
+                                error!("Failed to remove sidecar {}: {}", path.display(), err)
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => error!(
+                "Failed to load cancelled jobs for \
              cleanup: {}",
-            err
-        ),
-    }
+                err
+            ),
+        }
 
-    // Resume segments of jobs that will never resume (finished, cancelled,
-    // failed for good, deleted) were never removed by older versions and can
-    // add up to tens of GB. Runs in the background; queued and running jobs
-    // keep theirs.
-    {
-        let sweep_db = db.clone();
-        let scratch_dir = config.files.scratch_dir.clone();
-        tokio::spawn(async move {
-            match alchemist::media::pipeline::sweep_stale_resume_state(
-                &sweep_db,
-                scratch_dir.as_deref(),
-            )
-            .await
-            {
-                Ok((0, _)) => {}
-                Ok((count, bytes)) => info!(
-                    "Removed {} stale resume segment folder(s), {:.1} GB",
-                    count,
-                    bytes as f64 / 1e9
-                ),
-                Err(err) => error!("Failed to sweep stale resume segments: {}", err),
-            }
-        });
-    }
-
-    // Log cleanup can touch millions of rows on old databases, so it runs in
-    // the background in small batches instead of delaying startup.
-    {
-        let cleanup_db = db.clone();
-        let retention_days = config.system.log_retention_days.unwrap_or(30);
-        tokio::spawn(async move {
-            match cleanup_db.cleanup_noise_logs().await {
-                Ok(count) if count > 0 => info!("Removed {} ffmpeg banner log rows", count),
-                Ok(_) => {}
-                Err(err) => error!("Failed to clean up noise logs: {}", err),
-            }
-            match cleanup_db.prune_old_logs(retention_days).await {
-                Ok(count) if count > 0 => info!("Pruned {} old log rows", count),
-                Ok(_) => {}
-                Err(err) => error!("Failed to prune old logs: {}", err),
-            }
-            match cleanup_db
-                .prune_logs_to_row_cap(alchemist::db::LOG_MAX_ROWS)
+        // Resume segments of jobs that will never resume (finished, cancelled,
+        // failed for good, deleted) were never removed by older versions and can
+        // add up to tens of GB. Runs in the background; queued and running jobs
+        // keep theirs.
+        {
+            let sweep_db = db.clone();
+            let scratch_dir = config.files.scratch_dir.clone();
+            tokio::spawn(async move {
+                match alchemist::media::pipeline::sweep_stale_resume_state(
+                    &sweep_db,
+                    scratch_dir.as_deref(),
+                )
                 .await
-            {
-                Ok(count) if count > 0 => info!("Pruned {} log rows over the row cap", count),
-                Ok(_) => {}
-                Err(err) => error!("Failed to cap log rows: {}", err),
-            }
-        });
+                {
+                    Ok((0, _)) => {}
+                    Ok((count, bytes)) => info!(
+                        "Removed {} stale resume segment folder(s), {:.1} GB",
+                        count,
+                        bytes as f64 / 1e9
+                    ),
+                    Err(err) => error!("Failed to sweep stale resume segments: {}", err),
+                }
+            });
+        }
+
+        // Log cleanup can touch millions of rows on old databases, so it runs in
+        // the background in small batches instead of delaying startup.
+        {
+            let cleanup_db = db.clone();
+            let retention_days = config.system.log_retention_days.unwrap_or(30);
+            tokio::spawn(async move {
+                match cleanup_db.cleanup_noise_logs().await {
+                    Ok(count) if count > 0 => info!("Removed {} ffmpeg banner log rows", count),
+                    Ok(_) => {}
+                    Err(err) => error!("Failed to clean up noise logs: {}", err),
+                }
+                match cleanup_db.prune_old_logs(retention_days).await {
+                    Ok(count) if count > 0 => info!("Pruned {} old log rows", count),
+                    Ok(_) => {}
+                    Err(err) => error!("Failed to prune old logs: {}", err),
+                }
+                match cleanup_db
+                    .prune_logs_to_row_cap(alchemist::db::LOG_MAX_ROWS)
+                    .await
+                {
+                    Ok(count) if count > 0 => info!("Pruned {} log rows over the row cap", count),
+                    Ok(_) => {}
+                    Err(err) => error!("Failed to cap log rows: {}", err),
+                }
+            });
+        }
     }
 
     match db.cleanup_expired_sessions().await {

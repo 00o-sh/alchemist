@@ -134,6 +134,17 @@ All notable changes to this project will be documented in this file.
   replace the first, whose original was already gone. The second is now skipped.
   With `replace_strategy = "keep"`, a video or subtitle file that appears during
   the encode is kept as well.
+- `alchemist --mcp` beside a running server no longer puts the server's running
+  jobs back in the queue.
+- A Radarr, Sonarr or Tautulli address that redirects to another host is not
+  followed, because the API key would go along.
+- The config editor does not show keys that are commented out, and its error
+  messages do not quote the line.
+- The last notification target can be deleted for good when it came from an
+  old-format setting.
+- A file name with `@everyone` does not ring everyone through a Discord bot.
+- A second `POST /api/scan` is refused while one runs.
+- The trash does not follow links that were put inside it.
 - **A lost config.toml no longer reopens setup.** When the database has an
   account, Alchemist starts paused with the settings the database still holds,
   and the owner can log in. `--reset-auth` runs setup again.

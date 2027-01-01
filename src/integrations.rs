@@ -82,8 +82,23 @@ fn cache() -> &'static Mutex<HashMap<(ArrKind, String), CacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Follows a redirect only to the same host: the API key goes along.
+pub(crate) fn same_host_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let from = attempt.previous().last().and_then(|url| url.host_str());
+        if attempt.previous().len() > 5 {
+            attempt.error("too many redirects")
+        } else if from == attempt.url().host_str() {
+            attempt.follow()
+        } else {
+            attempt.error("it redirects to another host")
+        }
+    })
+}
+
 fn client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
+        .redirect(same_host_redirects())
         .timeout(REQUEST_TIMEOUT)
         .build()
         .ok()
@@ -943,5 +958,27 @@ pub(crate) mod tests {
             to_local(&connection, "/elsewhere/Film"),
             PathBuf::from("/elsewhere/Film")
         );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_does_not_take_the_key_to_another_host()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use axum::{Router, response::Redirect, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let elsewhere = format!("http://localhost:{port}/there");
+        let app = Router::new()
+            .route("/here", get(|| async { Redirect::temporary("/there") }))
+            .route(
+                "/away",
+                get(move || async move { Redirect::temporary(&elsewhere) }),
+            )
+            .route("/there", get(|| async { "ok" }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = client().ok_or("no client")?;
+        let url = |path: &str| format!("http://127.0.0.1:{port}/{path}");
+        assert_eq!(client.get(url("here")).send().await?.text().await?, "ok");
+        assert!(client.get(url("away")).send().await.is_err());
+        Ok(())
     }
 }

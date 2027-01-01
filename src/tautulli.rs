@@ -139,6 +139,7 @@ async fn ask<T: DeserializeOwned>(
     }
     let failed = |err: reqwest::Error| format!("Tautulli: {}", err.without_url());
     let answer = reqwest::Client::builder()
+        .redirect(crate::integrations::same_host_redirects())
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(failed)?

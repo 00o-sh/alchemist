@@ -21,6 +21,9 @@ pub struct LibraryScanner {
     db: Arc<Db>,
     config: Arc<RwLock<Config>>,
     status: Arc<Mutex<ScanStatus>>,
+    /// Held while `POST /api/scan` walks the library, so that a second
+    /// request does not walk it at the same time.
+    pub direct_scan: Mutex<()>,
 }
 
 impl LibraryScanner {
@@ -34,6 +37,7 @@ impl LibraryScanner {
                 files_added: 0,
                 current_folder: None,
             })),
+            direct_scan: Mutex::new(()),
         }
     }
 

@@ -20,6 +20,13 @@ use tokio::sync::Mutex;
 use tracing::error;
 
 pub(crate) async fn scan_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let Ok(_scanning) = state.library_scanner.direct_scan.try_lock() else {
+        return api_error_response(
+            StatusCode::CONFLICT,
+            "SCAN_ALREADY_RUNNING",
+            "A library scan is already running",
+        );
+    };
     let config = state.config.read().await;
     let mut dirs: Vec<std::path::PathBuf> = config
         .scanner
