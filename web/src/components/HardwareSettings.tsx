@@ -45,6 +45,7 @@ interface HardwareSettings {
     cpu_preset: string;
     device_path: string | null;
     preferred_vendor: string | null;
+    cpu_lane_jobs?: number;
 }
 
 const isHardwarePendingError = (err: unknown) =>
@@ -448,6 +449,31 @@ export default function HardwareSettings() {
                                     disabled={saving}
                                     label="Allow CPU fallback"
                                 />
+                            </div>
+                            <div className="flex items-start justify-between gap-4 py-3">
+                                <div>
+                                    <label htmlFor="hardware-cpu-lane" className="text-sm font-medium text-helios-ink">Extra encodes on the processor</label>
+                                    <p className="mt-0.5 text-[13px] text-helios-slate">
+                                        Films encoded in software while the GPU works through its own. Shortens the queue, uses a lot of processor and power.
+                                        {!settings.allow_cpu_encoding && " Choosing a number also allows CPU encoding."}
+                                    </p>
+                                </div>
+                                <select
+                                    id="hardware-cpu-lane"
+                                    value={settings.allow_cpu_encoding ? settings.cpu_lane_jobs ?? 0 : 0}
+                                    disabled={saving}
+                                    onChange={(e) => {
+                                        const jobs = Number(e.target.value);
+                                        void saveImmediateSettings({
+                                            cpu_lane_jobs: jobs,
+                                            ...(jobs > 0 ? { allow_cpu_encoding: true } : {}),
+                                        });
+                                    }}
+                                    className={`${fieldClass} !w-24 shrink-0`}
+                                >
+                                    <option value={0}>Off</option>
+                                    {[1, 2, 3, 4, 5, 6, 7, 8].map((jobs) => <option key={jobs} value={jobs}>{jobs}</option>)}
+                                </select>
                             </div>
                         </div>
                     </section>

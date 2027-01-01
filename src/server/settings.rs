@@ -160,6 +160,9 @@ pub(crate) struct HardwareSettingsPayload {
     preferred_vendor: Option<String>,
     #[serde(default)]
     device_path: Option<String>,
+    /// Left as it is when omitted.
+    #[serde(default)]
+    cpu_lane_jobs: Option<usize>,
 }
 
 pub(crate) async fn get_hardware_settings_handler(
@@ -172,6 +175,7 @@ pub(crate) async fn get_hardware_settings_handler(
         cpu_preset: config.hardware.cpu_preset.to_string(),
         preferred_vendor: config.hardware.preferred_vendor.clone(),
         device_path: config.hardware.device_path.clone(),
+        cpu_lane_jobs: Some(config.hardware.cpu_lane_jobs),
     })
 }
 
@@ -192,6 +196,16 @@ pub(crate) async fn update_hardware_settings_handler(
         _ => crate::config::CpuPreset::Medium,
     };
     next_config.hardware.preferred_vendor = payload.preferred_vendor;
+    if let Some(jobs) = payload.cpu_lane_jobs {
+        if jobs > 8 {
+            return api_error_response(
+                StatusCode::BAD_REQUEST,
+                "HARDWARE_SETTINGS_INVALID",
+                "cpu_lane_jobs can be at most 8",
+            );
+        }
+        next_config.hardware.cpu_lane_jobs = jobs;
+    }
     next_config.hardware.device_path =
         match normalize_optional_path(payload.device_path.as_deref(), "device_path") {
             Ok(path) => path,

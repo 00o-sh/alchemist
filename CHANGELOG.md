@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Extra encodes on the processor, in the settings.** Settings → Hardware has
+  an option for what `cpu_lane_jobs` did in config.toml only: encode films on
+  the processor while the GPU works through its own. Off by default.
 - **A trash folder for originals.** `[files] trash_days` (Settings → Output and
   files) keeps each original for some days instead of deleting it at once, and a
   click puts it back in place of the conversion. Off by default.
