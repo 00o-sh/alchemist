@@ -78,8 +78,12 @@ fn load_static_asset(path: &str) -> Option<Vec<u8>> {
         return Some(content.data.into_owned());
     }
 
-    let full_path = PathBuf::from("web/dist").join(path);
-    fs::read(full_path).ok()
+    // Only a build without the web UI inside reads it from the working folder.
+    #[cfg(not(feature = "embed-web"))]
+    return fs::read(PathBuf::from("web/dist").join(path)).ok();
+
+    #[cfg(feature = "embed-web")]
+    None
 }
 
 pub(crate) fn api_error_response(
@@ -360,7 +364,7 @@ pub async fn run_server(args: RunServerArgs) -> Result<()> {
     sys.refresh_memory();
 
     // Read setup token from environment (opt-in security layer).
-    let setup_token = std::env::var("ALCHEMIST_SETUP_TOKEN").ok();
+    let setup_token = crate::runtime::env_value("ALCHEMIST_SETUP_TOKEN");
     if setup_token.is_some() {
         info!("ALCHEMIST_SETUP_TOKEN is set — setup endpoints require token query param");
     }
@@ -1331,7 +1335,9 @@ fn sanitize_asset_path(raw: &str) -> Option<String> {
         if segment.is_empty() || segment == "." {
             continue;
         }
-        if segment == ".." {
+        // A colon starts a drive or a stream on Windows, and `join` with a
+        // drive would leave the web folder.
+        if segment == ".." || segment.contains([':', '\0']) {
             return None;
         }
         segments.push(segment);

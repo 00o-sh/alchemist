@@ -99,6 +99,11 @@ non-private source IP, so the gate rejects them. Two fixes:
 - Set `ALCHEMIST_SETUP_TOKEN=<secret>` and open
   `http://host:3000/setup?token=<secret>`.
 
+Setup also refuses host names from outside your network, so that a
+web page cannot reach it through your browser. Open it by IP address
+(`http://192.168.1.10:3000/setup`) or under a local name such as
+`tower` or `tower.local`.
+
 Setup through a reverse proxy (Traefik, Caddy, nginx) is refused
 too unless the proxy's IP is listed in `[system] trusted_proxies`:
 the request carries forwarding headers, and without the listing

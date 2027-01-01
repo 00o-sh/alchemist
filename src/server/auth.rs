@@ -126,10 +126,20 @@ pub(crate) async fn logout_handler(
     // Only a logout that removed a real session wakes the open event streams,
     // so unauthenticated logout requests cannot make every stream query the
     // database.
-    if let Some(t) = token
-        && let Ok(true) = state.db.delete_session(&t).await
-    {
-        super::sse::recheck_open_event_streams(&state);
+    if let Some(t) = token {
+        match state.db.delete_session(&t).await {
+            Ok(true) => super::sse::recheck_open_event_streams(&state),
+            Ok(false) => {}
+            // Saying "ok" here would leave the session usable for weeks.
+            Err(err) => {
+                tracing::error!(error = %err, "the session could not be ended");
+                return api_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "LOGOUT_FAILED",
+                    "The session could not be ended. Please try again.",
+                );
+            }
+        }
     }
 
     let cookie = build_clear_session_cookie();
