@@ -349,6 +349,10 @@ pub async fn played(connection: &TautulliConnection, days: u32) -> Result<Played
         }));
         played.titles.remove("");
         if count < PAGE {
+            // A history that is gone must not read as "nobody watches anything".
+            if played.titles.is_empty() {
+                return Err(format!("Tautulli knows of no plays in {days} days"));
+            }
             return Ok(played);
         }
         start += count;
@@ -457,6 +461,23 @@ pub(crate) mod tests {
             plain_title("Mission Impossible - Fallout (2018)")
         );
         assert_eq!(plain_title("The Office (US)"), "theofficeus");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_empty_history_is_not_taken_for_nobody_watching() -> anyhow::Result<()> {
+        let empty = || async {
+            Json(json!({"response": {"result": "success", "message": null, "data": {"data": []}}}))
+        };
+        let app = axum::Router::new().route("/api/v2", axum::routing::get(empty));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let connection = TautulliConnection {
+            url: format!("http://{}", listener.local_addr()?),
+            api_key: "SECRETKEY".to_string(),
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let error = played(&connection, 365).await.err().unwrap_or_default();
+        assert!(error.contains("no plays"), "{error}");
         Ok(())
     }
 

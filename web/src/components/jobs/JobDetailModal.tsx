@@ -187,6 +187,11 @@ export function JobDetailModal({
                                         Queue position: <span className="font-medium text-helios-ink">{focusedJob.queue_position}</span>
                                     </p>
                                 )}
+                                {status === "queued" && focusedJob.left_for_viewers && (
+                                    <p className="text-sm text-helios-slate">
+                                        Left alone: somebody played this in the last 12 months, or that is not known yet. It waits until "Leave what people watch alone" is off.
+                                    </p>
+                                )}
                                 {status === "queued" && processorStatus?.blocked_reason && (
                                     <p className="text-sm text-helios-slate">
                                         Blocked: <span className="font-medium text-helios-ink">{processorStatus.message}</span>

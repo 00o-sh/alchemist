@@ -452,6 +452,10 @@ pub struct TranscodeConfig {
     /// Which queued file is encoded next.
     #[serde(default)]
     pub queue_order: QueueOrder,
+    /// Leave films and shows alone that somebody played in the last 12 months,
+    /// as Tautulli knows it. They stay queued until this is off again.
+    #[serde(default)]
+    pub leave_watched: bool,
     #[serde(default)]
     pub dolby_vision: DolbyVisionMode,
 }
@@ -533,6 +537,36 @@ pub enum QueueOrder {
     /// Films and shows that nobody played in the last 12 months, as Tautulli
     /// knows it. Among those, and among the rest, the biggest savings first.
     UnwatchedFirst,
+}
+
+/// Which queued files may be encoded, and in which order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueRule {
+    pub order: QueueOrder,
+    pub leave_watched: bool,
+}
+
+impl From<QueueOrder> for QueueRule {
+    fn from(order: QueueOrder) -> Self {
+        Self {
+            order,
+            leave_watched: false,
+        }
+    }
+}
+
+impl TranscodeConfig {
+    pub fn queue_rule(&self) -> QueueRule {
+        QueueRule {
+            order: self.queue_order,
+            leave_watched: self.leave_watched,
+        }
+    }
+
+    /// Whether the queue depends on what Tautulli knows.
+    pub fn needs_watch_history(&self) -> bool {
+        self.leave_watched || self.queue_order == QueueOrder::UnwatchedFirst
+    }
 }
 
 /// What to do with a Dolby Vision film. The encoders in use drop the Dolby
@@ -1242,6 +1276,7 @@ impl Default for Config {
                 max_source_height: 0,
                 lossless_audio: LosslessAudioMode::Opus,
                 queue_order: QueueOrder::Added,
+                leave_watched: false,
                 dolby_vision: DolbyVisionMode::Skip,
             },
             hardware: HardwareConfig {
@@ -1430,6 +1465,12 @@ impl Config {
                 "min_vmaf_score must be between 0.0 and 100.0, got {}",
                 self.quality.min_vmaf_score
             );
+        }
+
+        // Without Tautulli nothing would ever be known, and the queue would stand
+        // still without a word.
+        if self.transcode.leave_watched && self.integrations.tautulli.is_none() {
+            anyhow::bail!("transcode.leave_watched needs [integrations.tautulli]");
         }
 
         for entry in &self.scanner.exclude_paths {
@@ -1705,6 +1746,18 @@ mod tests {
         assert!(wildcard_matches("s??e01", "S01E01"));
         assert!(!wildcard_matches("extras", "extras2"));
         assert!(!wildcard_matches("a*b", "abc"));
+    }
+
+    #[test]
+    fn leaving_watched_files_alone_needs_tautulli() {
+        let mut config = Config::default();
+        config.transcode.leave_watched = true;
+        assert!(config.validate().is_err());
+        config.integrations.tautulli = Some(TautulliConnection {
+            url: "http://tautulli:8181".to_string(),
+            api_key: "key".to_string(),
+        });
+        assert!(config.validate().is_ok());
     }
 
     #[test]

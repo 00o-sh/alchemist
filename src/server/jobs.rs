@@ -829,6 +829,9 @@ pub(crate) struct JobDetailResponse {
     decision_explanation: Option<Explanation>,
     failure_explanation: Option<Explanation>,
     queue_position: Option<u32>,
+    /// Queued, but left alone because people watch it (`leave_watched`), or
+    /// because that is not known yet.
+    left_for_viewers: bool,
 }
 
 pub(crate) async fn get_job_detail_handler(
@@ -933,10 +936,10 @@ pub(crate) async fn get_job_detail_handler(
     };
     let encode_history_runs = group_encode_attempts_by_run(&encode_attempts);
 
-    let queue_position = if job.status == JobState::Queued {
-        let order = state.config.read().await.transcode.queue_order;
-        match state.db.get_queue_position(id, order).await {
-            Ok(position) => position,
+    let (queue_position, left_for_viewers) = if job.status == JobState::Queued {
+        let queue = state.config.read().await.transcode.queue_rule();
+        match state.db.get_queue_position(id, queue).await {
+            Ok(position) => (position, queue.leave_watched && position.is_none()),
             Err(err) => {
                 return api_error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -946,7 +949,7 @@ pub(crate) async fn get_job_detail_handler(
             }
         }
     } else {
-        None
+        (None, false)
     };
 
     axum::Json(JobDetailResponse {
@@ -961,6 +964,7 @@ pub(crate) async fn get_job_detail_handler(
         decision_explanation,
         failure_explanation,
         queue_position,
+        left_for_viewers,
     })
     .into_response()
 }

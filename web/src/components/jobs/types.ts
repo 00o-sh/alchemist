@@ -109,6 +109,7 @@ export interface JobDetail {
     decision_explanation: ExplanationPayload | null;
     failure_explanation: ExplanationPayload | null;
     queue_position: number | null;
+    left_for_viewers?: boolean;
 }
 
 export interface ProcessorStatus {

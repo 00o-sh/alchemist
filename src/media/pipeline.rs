@@ -6683,7 +6683,8 @@ mod tests {
         let state = db.quality_state(job.id).await?;
         assert_eq!((state.retries, state.offset, state.tested), (1, 4, false));
         assert_eq!(
-            db.get_queue_position(job.id, Default::default()).await?,
+            db.get_queue_position(job.id, crate::config::QueueOrder::Added)
+                .await?,
             Some(3)
         );
         let mut order = Vec::new();
@@ -6880,13 +6881,15 @@ mod tests {
         db.update_job_status(job.id, crate::db::JobState::Queued)
             .await?;
         assert!(
-            db.claim_next_precheck(Default::default()).await?.is_none(),
+            db.claim_next_precheck(crate::config::QueueOrder::Added)
+                .await?
+                .is_none(),
             "not before the first look has decided on it"
         );
         db.add_decision(job.id, "transcode", "transcode_h264_source")
             .await?;
         let claimed = db
-            .claim_next_precheck(Default::default())
+            .claim_next_precheck(crate::config::QueueOrder::Added)
             .await?
             .ok_or_else(|| anyhow::anyhow!("nothing to check"))?;
         assert!(
@@ -6895,7 +6898,9 @@ mod tests {
         );
         pipeline.precheck_job(claimed).await?;
         assert!(
-            db.claim_next_precheck(Default::default()).await?.is_none(),
+            db.claim_next_precheck(crate::config::QueueOrder::Added)
+                .await?
+                .is_none(),
             "checked twice"
         );
         let tested = db.quality_state(job.id).await?.tested;
