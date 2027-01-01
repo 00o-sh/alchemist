@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Right names after a conversion.** With `rename_files = true` under
+  `[integrations.radarr]` or `[integrations.sonarr]`, Alchemist has the new file
+  renamed after the naming scheme there, so a name no longer says HEVC and
+  TrueHD for an AV1 file with Opus sound.
+
 - **Dolby Vision films are left alone.** The GPU encoders drop Dolby Vision, and
   with the original deleted it was gone for good. Such films are now skipped and
   listed under skipped jobs. `[transcode] dolby_vision = "hdr10"` (Settings →
@@ -100,6 +105,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Radarr and Sonarr hear of a new file once the original is gone.** They were
+  asked to look before that, still found the original, and then listed the title
+  as missing until their next own refresh.
 - **Encode times after a restart are right.** A film that was resumed got only
   the time since the restart, which gave speeds like 97,646x and a queue
   estimate that was too short. All its parts count now, and the estimate leaves

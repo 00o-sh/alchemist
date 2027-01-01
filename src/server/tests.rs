@@ -5220,6 +5220,7 @@ fn telegram_and_arr_config(config: &mut crate::config::Config) {
         api_key: "RADARRKEY".to_string(),
         remote_root: None,
         local_root: None,
+        rename_files: false,
     });
 }
 
@@ -6045,6 +6046,7 @@ async fn mcp_api_tools_follow_the_rest_api() -> std::result::Result<(), Box<dyn 
             api_key: "radarr-secret".to_string(),
             remote_root: None,
             local_root: None,
+            rename_files: false,
         });
     })
     .await?;

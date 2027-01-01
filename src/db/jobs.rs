@@ -1690,6 +1690,16 @@ impl Db {
         Ok(job)
     }
 
+    /// Notes that the file a job wrote has moved.
+    pub async fn set_job_output_path(&self, id: i64, path: &Path) -> Result<()> {
+        sqlx::query("UPDATE jobs SET output_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+            .bind(path.to_string_lossy().as_ref())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn has_job_with_output_path(&self, path: &str) -> Result<bool> {
         let row: Option<(i64,)> =
             sqlx::query_as("SELECT 1 FROM jobs WHERE output_path = ? AND archived = 0 LIMIT 1")

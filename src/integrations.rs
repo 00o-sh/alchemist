@@ -62,8 +62,8 @@ struct CacheEntry {
     titles: Vec<CachedTitle>,
 }
 
-fn cache() -> &'static Mutex<HashMap<ArrKind, CacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<ArrKind, CacheEntry>>> = OnceLock::new();
+fn cache() -> &'static Mutex<HashMap<(ArrKind, String), CacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<(ArrKind, String), CacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -89,7 +89,7 @@ fn to_local(connection: &ArrConnection, remote: &str) -> PathBuf {
 async fn titles(kind: ArrKind, connection: &ArrConnection) -> Option<Vec<CachedTitle>> {
     {
         let cache = cache().lock().await;
-        if let Some(entry) = cache.get(&kind)
+        if let Some(entry) = cache.get(&(kind, connection.url.clone()))
             && entry.fetched.elapsed() < CACHE_TTL
         {
             return Some(entry.titles.clone());
@@ -145,7 +145,7 @@ async fn titles(kind: ArrKind, connection: &ArrConnection) -> Option<Vec<CachedT
         .collect();
 
     cache().lock().await.insert(
-        kind,
+        (kind, connection.url.clone()),
         CacheEntry {
             fetched: Instant::now(),
             titles: titles.clone(),
@@ -205,49 +205,243 @@ pub async fn film_runtime_secs(integrations: &IntegrationsConfig, file: &Path) -
         .and_then(|(_, title)| title.runtime_secs)
 }
 
-/// Asks Radarr or Sonarr to rescan the title that owns `file`, so it picks up
-/// the replaced file. Returns true when a rescan was queued.
-pub async fn request_rescan(integrations: &IntegrationsConfig, file: &Path) -> bool {
-    let Some((kind, title)) = title_for(integrations, file).await else {
-        return false;
-    };
+/// Sends a request to Radarr or Sonarr and reads the JSON of the answer.
+async fn ask(
+    kind: ArrKind,
+    connection: &ArrConnection,
+    request: impl FnOnce(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+) -> Option<serde_json::Value> {
+    let base = format!("{}/api/v3", connection.url.trim_end_matches('/'));
+    let response = request(&client()?, &base)
+        .header("X-Api-Key", &connection.api_key)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status);
+    match response {
+        Ok(response) => match response.json().await {
+            Ok(answer) => Some(answer),
+            Err(err) => {
+                tracing::warn!("{kind:?}: could not read an answer: {err}");
+                None
+            }
+        },
+        Err(err) => {
+            tracing::warn!("{kind:?}: a request failed: {err}");
+            None
+        }
+    }
+}
+
+/// Queues a command and returns its id.
+async fn command(
+    kind: ArrKind,
+    connection: &ArrConnection,
+    body: serde_json::Value,
+) -> Option<i64> {
+    ask(kind, connection, |client, base| {
+        client.post(format!("{base}/command")).json(&body)
+    })
+    .await?
+    .get("id")?
+    .as_i64()
+}
+
+/// Waits until a queued command is done. False when it failed or takes too long.
+async fn finished(kind: ArrKind, connection: &ArrConnection, command: i64) -> bool {
+    const POLL: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 3 });
+    const LIMIT: Duration = Duration::from_secs(15 * 60);
+    let started = Instant::now();
+    while started.elapsed() < LIMIT {
+        let status = ask(kind, connection, |client, base| {
+            client.get(format!("{base}/command/{command}"))
+        })
+        .await;
+        match status.as_ref().and_then(|status| status["status"].as_str()) {
+            Some("completed") => return true,
+            Some("queued" | "started") => tokio::time::sleep(POLL).await,
+            other => {
+                tracing::warn!("{kind:?}: command {command} ended as {other:?}");
+                return false;
+            }
+        }
+    }
+    tracing::warn!("{kind:?}: command {command} is not done yet; not waiting any longer");
+    false
+}
+
+/// Tells Radarr or Sonarr that `file` took the place of a title's file, and has
+/// it renamed after the naming scheme there if `rename_files` is on. Returns
+/// the new path when the file was renamed.
+///
+/// To be called once the original is gone: while it is still there, it stays
+/// the title's file, and is then reported as missing.
+pub async fn after_replacement(integrations: &IntegrationsConfig, file: &Path) -> Option<PathBuf> {
+    let (kind, title) = title_for(integrations, file).await?;
     let connection = match kind {
         ArrKind::Radarr => integrations.radarr.as_ref(),
         ArrKind::Sonarr => integrations.sonarr.as_ref(),
+    }?;
+    let (refresh, title_key, file_key) = match kind {
+        ArrKind::Radarr => (
+            serde_json::json!({ "name": "RefreshMovie", "movieIds": [title.id] }),
+            "movieId",
+            "movieFileId",
+        ),
+        ArrKind::Sonarr => (
+            serde_json::json!({ "name": "RefreshSeries", "seriesId": title.id }),
+            "seriesId",
+            "episodeFileId",
+        ),
     };
-    let Some(connection) = connection else {
-        return false;
-    };
-    let body = match kind {
-        ArrKind::Radarr => serde_json::json!({ "name": "RefreshMovie", "movieIds": [title.id] }),
-        ArrKind::Sonarr => serde_json::json!({ "name": "RefreshSeries", "seriesId": title.id }),
-    };
-    let url = format!("{}/api/v3/command", connection.url.trim_end_matches('/'));
-    let Some(client) = client() else {
-        return false;
-    };
-    match client
-        .post(&url)
-        .header("X-Api-Key", &connection.api_key)
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(response) if response.status().is_success() => true,
-        Ok(response) => {
-            tracing::warn!("{kind:?}: rescan request returned {}", response.status());
-            false
-        }
-        Err(err) => {
-            tracing::warn!("{kind:?}: rescan request failed: {err}");
-            false
-        }
+    let refresh = command(kind, connection, refresh).await?;
+    tracing::info!("Asked {kind:?} to rescan {}", file.display());
+    if !connection.rename_files || !finished(kind, connection, refresh).await {
+        return None;
     }
+
+    let proposals = ask(kind, connection, |client, base| {
+        client
+            .get(format!("{base}/rename"))
+            .query(&[(title_key, title.id)])
+    })
+    .await?;
+    // Paths in it are relative to the folder of the title. Other files of the
+    // title are not ours to rename.
+    let proposal = proposals.as_array()?.iter().find(|proposal| {
+        proposal["existingPath"]
+            .as_str()
+            .is_some_and(|path| title.local_path.join(path) == file)
+    })?;
+    let renamed = title.local_path.join(proposal["newPath"].as_str()?);
+    let rename = command(
+        kind,
+        connection,
+        serde_json::json!({
+            "name": "RenameFiles",
+            title_key: title.id,
+            "files": [proposal[file_key].as_i64()?],
+        }),
+    )
+    .await?;
+    if !finished(kind, connection, rename).await || !renamed.is_file() {
+        return None;
+    }
+    tracing::info!(
+        "{kind:?} renamed {} to {}",
+        file.display(),
+        renamed.display()
+    );
+    Some(renamed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::{Json, Query, State};
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    type Asked = Arc<StdMutex<Vec<Value>>>;
+
+    /// A Radarr with one film, and the commands it was given.
+    async fn radarr(
+        film: PathBuf,
+        rename_files: bool,
+    ) -> anyhow::Result<(IntegrationsConfig, Asked)> {
+        let asked = Asked::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let folder = film.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/v3/movie",
+                get(move || std::future::ready(Json(json!([{"id": 7, "path": folder}])))),
+            )
+            .route(
+                "/api/v3/command",
+                post(move |State(asked): State<Asked>, Json(command): Json<Value>| async move {
+                    if command["name"] == "RenameFiles" {
+                        let _ = std::fs::rename(film.join("old HEVC.mkv"), film.join("new AV1.mkv"));
+                    }
+                    if let Ok(mut asked) = asked.lock() {
+                        asked.push(command);
+                    }
+                    Json(json!({"id": 5, "status": "queued"}))
+                }),
+            )
+            .route(
+                "/api/v3/command/5",
+                get(|| std::future::ready(Json(json!({"id": 5, "status": "completed"})))),
+            )
+            .route(
+                "/api/v3/rename",
+                get(|Query(query): Query<HashMap<String, String>>| {
+                    assert_eq!(query.get("movieId").map(String::as_str), Some("7"));
+                    std::future::ready(Json(json!([
+                        {"movieFileId": 1, "existingPath": "other.mkv", "newPath": "x.mkv"},
+                        {"movieFileId": 2, "existingPath": "old HEVC.mkv", "newPath": "new AV1.mkv"},
+                    ])))
+                }),
+            )
+            .with_state(asked.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let radarr = ArrConnection {
+            url,
+            api_key: "key".to_string(),
+            remote_root: None,
+            local_root: None,
+            rename_files,
+        };
+        Ok((
+            IntegrationsConfig {
+                radarr: Some(radarr),
+                sonarr: None,
+            },
+            asked,
+        ))
+    }
+
+    fn film_folder() -> anyhow::Result<PathBuf> {
+        let film = std::env::temp_dir().join(format!("alchemist_arr_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&film)?;
+        std::fs::write(film.join("old HEVC.mkv"), "film")?;
+        Ok(film)
+    }
+
+    #[tokio::test]
+    async fn radarr_renames_only_the_converted_file() -> anyhow::Result<()> {
+        let film = film_folder()?;
+        let (integrations, asked) = radarr(film.clone(), true).await?;
+        assert_eq!(
+            after_replacement(&integrations, &film.join("old HEVC.mkv")).await,
+            Some(film.join("new AV1.mkv"))
+        );
+        let asked = asked.lock().map(|asked| asked.clone()).unwrap_or_default();
+        assert_eq!(
+            asked,
+            [
+                json!({"name": "RefreshMovie", "movieIds": [7]}),
+                json!({"name": "RenameFiles", "movieId": 7, "files": [2]}),
+            ]
+        );
+        std::fs::remove_dir_all(film)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn radarr_only_rescans_unless_told_to_rename() -> anyhow::Result<()> {
+        let film = film_folder()?;
+        let (integrations, asked) = radarr(film.clone(), false).await?;
+        assert_eq!(
+            after_replacement(&integrations, &film.join("old HEVC.mkv")).await,
+            None
+        );
+        assert_eq!(asked.lock().map(|asked| asked.len()).unwrap_or(0), 1);
+        assert!(film.join("old HEVC.mkv").exists());
+        std::fs::remove_dir_all(film)?;
+        Ok(())
+    }
 
     #[test]
     fn remote_paths_map_to_local_roots() {
@@ -256,6 +450,7 @@ mod tests {
             api_key: "key".to_string(),
             remote_root: Some("/movies/".to_string()),
             local_root: Some("/media/movies".to_string()),
+            rename_files: false,
         };
         assert_eq!(
             to_local(&connection, "/movies/Toy Story (1995)"),

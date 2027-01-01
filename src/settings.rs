@@ -1000,6 +1000,7 @@ mod tests {
             api_key: api_key.to_string(),
             remote_root: None,
             local_root: None,
+            rename_files: false,
         }
     }
 

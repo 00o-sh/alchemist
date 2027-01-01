@@ -4151,19 +4151,37 @@ impl Pipeline {
         self.verify_chapter_preservation(job_id, context.metadata, context.output_path)
             .await;
 
+        self.remove_original(job_id, input_path, &context, picture_unconfirmed, &steps)
+            .await;
+
         // Let Radarr/Sonarr pick up the new file (best effort, off the job path).
-        {
-            let integrations = self.config.read().await.integrations.clone();
-            if integrations.radarr.is_some() || integrations.sonarr.is_some() {
-                let path = context.output_path.to_path_buf();
-                tokio::spawn(async move {
-                    if crate::integrations::request_rescan(&integrations, &path).await {
-                        tracing::info!("Asked Radarr/Sonarr to rescan {}", path.display());
-                    }
-                });
-            }
+        let integrations = self.config.read().await.integrations.clone();
+        if integrations.radarr.is_some() || integrations.sonarr.is_some() {
+            let path = context.output_path.to_path_buf();
+            let db = self.db.clone();
+            tokio::spawn(async move {
+                if let Some(renamed) =
+                    crate::integrations::after_replacement(&integrations, &path).await
+                    && let Err(err) = db.set_job_output_path(job_id, &renamed).await
+                {
+                    tracing::warn!(job_id, "Failed to note the new file name: {err}");
+                }
+            });
         }
 
+        Ok(())
+    }
+
+    /// Deletes the original of a finished job, if that is wanted and the new
+    /// file is a full replacement.
+    async fn remove_original(
+        &self,
+        job_id: i64,
+        input_path: &Path,
+        context: &FinalizeJobContext<'_>,
+        picture_unconfirmed: Option<String>,
+        steps: &crate::db::StepReporter,
+    ) {
         if let Ok(file_settings) = self.db.get_file_settings().await
             && file_settings.delete_source
         {
@@ -4190,7 +4208,7 @@ impl Pipeline {
                 );
                 tracing::error!(job_id, "{}", message);
                 self.record_job_log(job_id, "error", &message).await;
-                return Ok(());
+                return;
             }
             match std::fs::metadata(context.output_path) {
                 Ok(m) if m.len() > 0 => {
@@ -4215,8 +4233,6 @@ impl Pipeline {
                 }
             }
         }
-
-        Ok(())
     }
 
     async fn handle_finalize_failure(
@@ -6439,6 +6455,43 @@ mod tests {
         Ok(())
     }
 
+    /// A Radarr that knows the film in `folder`. Reports for each command
+    /// whether `original` was still there.
+    async fn radarr_looking_for(
+        folder: &Path,
+        original: &Path,
+    ) -> anyhow::Result<(
+        crate::config::ArrConnection,
+        tokio::sync::mpsc::UnboundedReceiver<bool>,
+    )> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (seen, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let films = serde_json::json!([{"id": 1, "path": folder}]);
+        let original = original.to_path_buf();
+        let app = axum::Router::new()
+            .route(
+                "/api/v3/movie",
+                axum::routing::get(move || std::future::ready(axum::Json(films.clone()))),
+            )
+            .route(
+                "/api/v3/command",
+                axum::routing::post(move || {
+                    let _ = seen.send(original.exists());
+                    std::future::ready(axum::Json(serde_json::json!({"id": 1})))
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let radarr = crate::config::ArrConnection {
+            url,
+            api_key: "key".to_string(),
+            remote_root: None,
+            local_root: None,
+            rename_files: false,
+        };
+        Ok((radarr, receiver))
+    }
+
     /// Finalizes an encode of `encode_crf` with `delete_source` and the picture
     /// check on. Returns whether the source and the output exist afterwards.
     async fn finalize_with_picture_check(
@@ -6472,6 +6525,8 @@ mod tests {
 
         let pipeline = test_pipeline(db.clone(), false);
         pipeline.config.write().await.quality.enable_vmaf = true;
+        let (radarr, mut originals_seen) = radarr_looking_for(&root, &input).await?;
+        pipeline.config.write().await.integrations.radarr = Some(radarr);
         let analysis = FfmpegAnalyzer.analyze(&input).await?;
         let plan = TranscodePlan {
             filters,
@@ -6503,6 +6558,13 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("missing job"))?
             .status;
         let found = (input.exists(), output.exists(), state);
+        // Told of a new file, and not while the original is about to go.
+        if found.1 {
+            let seen =
+                tokio::time::timeout(std::time::Duration::from_secs(10), originals_seen.recv())
+                    .await?;
+            assert_eq!(seen, Some(found.0), "Radarr was told too early");
+        }
         drop(pipeline);
         drop(db);
         let _ = std::fs::remove_dir_all(root);
