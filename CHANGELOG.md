@@ -111,6 +111,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Radarr and Sonarr keep the quality of a converted film.** They guessed it
+  anew from the file name, and a Remux could turn into a WEBDL, which the
+  quality profile may want to download again as an upgrade. The quality and the
+  edition of the original are now set on the new file, before any renaming.
+- **Settings are saved while the database is busy.** Saving could fail with
+  "database is locked" during encodes, after config.toml had been written.
 - **Radarr and Sonarr hear of a new file once the original is gone.** They were
   asked to look before that, still found the original, and then listed the title
   as missing until their next own refresh.

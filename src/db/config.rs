@@ -883,7 +883,9 @@ impl Db {
     /// transaction, so a mid-projection failure left the scheduler and
     /// watcher reading a mix of old and new config (RG-21).
     pub async fn replace_config_projection(&self, config: &crate::config::Config) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        // It reads before it writes, and SQLite refuses such a transaction at
+        // once when another writer got in between. So it takes its turn first.
+        let mut tx = super::retry_while_busy(|| self.pool.begin_with("BEGIN IMMEDIATE")).await?;
         Self::replace_watch_dirs_in_tx(
             &mut tx,
             &self.watch_dir_flags,
@@ -1214,6 +1216,25 @@ mod tests {
             assert!(!db.legacy_settings_adoption_pending().await?);
             db.pool.close().await;
         }
+        let _ = std::fs::remove_file(db_path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settings_are_saved_after_a_long_lock() -> anyhow::Result<()> {
+        let db_path = temp_db_path("alchemist_config_projection_busy");
+        let db = Db::new(db_path.to_string_lossy().as_ref()).await?;
+        // Another writer holds the database for longer than busy_timeout (5 s).
+        let mut writer = db.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await?;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
+            sqlx::query("COMMIT").execute(&mut *writer).await
+        });
+        db.replace_config_projection(&crate::config::Config::default())
+            .await?;
+        release.await??;
+        db.pool.close().await;
         let _ = std::fs::remove_file(db_path);
         Ok(())
     }

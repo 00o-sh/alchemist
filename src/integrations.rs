@@ -30,6 +30,13 @@ impl ArrKind {
             Self::Sonarr => "api/v3/series",
         }
     }
+
+    fn connection(self, integrations: &IntegrationsConfig) -> Option<&ArrConnection> {
+        match self {
+            Self::Radarr => integrations.radarr.as_ref(),
+            Self::Sonarr => integrations.sonarr.as_ref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -269,18 +276,98 @@ async fn finished(kind: ArrKind, connection: &ArrConnection, command: i64) -> bo
     false
 }
 
+/// The files Radarr or Sonarr has for a title.
+async fn files_of(
+    kind: ArrKind,
+    connection: &ArrConnection,
+    title: &CachedTitle,
+) -> Option<Vec<serde_json::Value>> {
+    let (endpoint, title_key) = match kind {
+        ArrKind::Radarr => ("moviefile", "movieId"),
+        ArrKind::Sonarr => ("episodefile", "seriesId"),
+    };
+    let files = ask(kind, connection, |client, base| {
+        client
+            .get(format!("{base}/{endpoint}"))
+            .query(&[(title_key, title.id)])
+    })
+    .await?;
+    files.as_array().cloned()
+}
+
+/// Whether `entry` of [`files_of`] is `file`.
+fn is_file(connection: &ArrConnection, entry: &serde_json::Value, file: &Path) -> bool {
+    entry["path"]
+        .as_str()
+        .is_some_and(|path| to_local(connection, path) == file)
+}
+
+/// What Radarr or Sonarr knows about a file and cannot read from a conversion
+/// of it: where it came from ("Remux-2160p") and the edition. To be asked while
+/// the file is still there, and given to [`after_replacement`].
+pub async fn file_details(
+    integrations: &IntegrationsConfig,
+    file: &Path,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let (kind, title) = title_for(integrations, file).await?;
+    let connection = kind.connection(integrations)?;
+    let entry = files_of(kind, connection, &title)
+        .await?
+        .into_iter()
+        .find(|entry| is_file(connection, entry, file))?;
+    Some(
+        ["quality", "edition"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_string(), entry.get(key)?.clone())))
+            .filter(|(_, value)| !value.is_null())
+            .collect(),
+    )
+}
+
+/// Gives `file` the details of the original it was made from. Without this,
+/// the quality is guessed from the name, and a guess below the real one can
+/// make Radarr or Sonarr download the title again as an upgrade.
+async fn keep_details(
+    kind: ArrKind,
+    connection: &ArrConnection,
+    title: &CachedTitle,
+    file: &Path,
+    mut details: serde_json::Map<String, serde_json::Value>,
+) -> Option<()> {
+    let id = files_of(kind, connection, title)
+        .await?
+        .iter()
+        .find(|entry| is_file(connection, entry, file))?["id"]
+        .as_i64()?;
+    details.insert("id".to_string(), id.into());
+    let endpoint = match kind {
+        ArrKind::Radarr => "moviefile",
+        ArrKind::Sonarr => "episodefile",
+    };
+    ask(kind, connection, |client, base| {
+        client
+            .put(format!("{base}/{endpoint}/bulk"))
+            .json(&[details])
+    })
+    .await?;
+    Some(())
+}
+
 /// Tells Radarr or Sonarr that `file` took the place of a title's file, and has
 /// it renamed after the naming scheme there if `rename_files` is on. Returns
 /// the new path when the file was renamed.
 ///
+/// `original` is what [`file_details`] said about the replaced file.
+///
 /// To be called once the original is gone: while it is still there, it stays
 /// the title's file, and is then reported as missing.
-pub async fn after_replacement(integrations: &IntegrationsConfig, file: &Path) -> Option<PathBuf> {
+pub async fn after_replacement(
+    integrations: &IntegrationsConfig,
+    file: &Path,
+    original: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Option<PathBuf> {
     let (kind, title) = title_for(integrations, file).await?;
-    let connection = match kind {
-        ArrKind::Radarr => integrations.radarr.as_ref(),
-        ArrKind::Sonarr => integrations.sonarr.as_ref(),
-    }?;
+    let connection = kind.connection(integrations)?;
     let (refresh, title_key, file_key) = match kind {
         ArrKind::Radarr => (
             serde_json::json!({ "name": "RefreshMovie", "movieIds": [title.id] }),
@@ -295,7 +382,22 @@ pub async fn after_replacement(integrations: &IntegrationsConfig, file: &Path) -
     };
     let refresh = command(kind, connection, refresh).await?;
     tracing::info!("Asked {kind:?} to rescan {}", file.display());
-    if !connection.rename_files || !finished(kind, connection, refresh).await {
+    let original = original.filter(|details| !details.is_empty());
+    if (original.is_none() && !connection.rename_files)
+        || !finished(kind, connection, refresh).await
+    {
+        return None;
+    }
+    if let Some(details) = original
+        && keep_details(kind, connection, &title, file, details)
+            .await
+            .is_none()
+    {
+        // A new name would carry the wrong quality for good.
+        tracing::warn!("{kind:?}: could not keep the quality of {}", file.display());
+        return None;
+    }
+    if !connection.rename_files {
         return None;
     }
 
@@ -338,7 +440,7 @@ pub async fn after_replacement(integrations: &IntegrationsConfig, file: &Path) -
 mod tests {
     use super::*;
     use axum::extract::{Json, Query, State};
-    use axum::routing::{get, post};
+    use axum::routing::{get, post, put};
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex as StdMutex};
 
@@ -353,6 +455,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let folder = film.clone();
+        let files = film.clone();
         let app = axum::Router::new()
             .route(
                 "/api/v3/movie",
@@ -368,6 +471,27 @@ mod tests {
                         asked.push(command);
                     }
                     Json(json!({"id": 5, "status": "queued"}))
+                }),
+            )
+            .route(
+                "/api/v3/moviefile",
+                get(move |Query(query): Query<HashMap<String, String>>| {
+                    assert_eq!(query.get("movieId").map(String::as_str), Some("7"));
+                    std::future::ready(Json(json!([
+                        {"id": 1, "path": files.join("original.mkv"), "edition": "IMAX",
+                         "quality": {"quality": {"name": "Remux-2160p"}}, "releaseGroup": "GRP"},
+                        {"id": 2, "path": files.join("old HEVC.mkv"),
+                         "quality": {"quality": {"name": "WEBDL-2160p"}}},
+                    ])))
+                }),
+            )
+            .route(
+                "/api/v3/moviefile/bulk",
+                put(|State(asked): State<Asked>, Json(files): Json<Value>| async move {
+                    if let Ok(mut asked) = asked.lock() {
+                        asked.push(files);
+                    }
+                    Json(json!([]))
                 }),
             )
             .route(
@@ -414,7 +538,7 @@ mod tests {
         let film = film_folder()?;
         let (integrations, asked) = radarr(film.clone(), true).await?;
         assert_eq!(
-            after_replacement(&integrations, &film.join("old HEVC.mkv")).await,
+            after_replacement(&integrations, &film.join("old HEVC.mkv"), None).await,
             Some(film.join("new AV1.mkv"))
         );
         let asked = asked.lock().map(|asked| asked.clone()).unwrap_or_default();
@@ -434,11 +558,34 @@ mod tests {
         let film = film_folder()?;
         let (integrations, asked) = radarr(film.clone(), false).await?;
         assert_eq!(
-            after_replacement(&integrations, &film.join("old HEVC.mkv")).await,
+            after_replacement(&integrations, &film.join("old HEVC.mkv"), None).await,
             None
         );
         assert_eq!(asked.lock().map(|asked| asked.len()).unwrap_or(0), 1);
         assert!(film.join("old HEVC.mkv").exists());
+        std::fs::remove_dir_all(film)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_quality_of_the_original_is_kept() -> anyhow::Result<()> {
+        let film = film_folder()?;
+        let (integrations, asked) = radarr(film.clone(), true).await?;
+        let original = file_details(&integrations, &film.join("original.mkv")).await;
+        after_replacement(&integrations, &film.join("old HEVC.mkv"), original).await;
+        let asked = asked.lock().map(|asked| asked.clone()).unwrap_or_default();
+        assert_eq!(
+            asked.get(1),
+            Some(&json!([{
+                "id": 2,
+                "quality": {"quality": {"name": "Remux-2160p"}},
+                "edition": "IMAX",
+            }]))
+        );
+        assert_eq!(
+            asked.get(2).map(|command| &command["name"]),
+            Some(&json!("RenameFiles"))
+        );
         std::fs::remove_dir_all(film)?;
         Ok(())
     }
