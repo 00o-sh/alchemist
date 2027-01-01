@@ -179,6 +179,15 @@ impl Transcoder {
         }
     }
 
+    /// Forgets a cancel that found no FFmpeg to stop, so it does not hit the next
+    /// run of the same job.
+    pub fn forget_pending_cancel(&self, job_id: i64) {
+        self.pending_cancels
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&job_id);
+    }
+
     /// Cancel all currently running jobs. Used during graceful shutdown.
     pub fn cancel_all_jobs(&self) -> usize {
         let mut channels = match self.cancel_channels.lock() {
@@ -384,7 +393,7 @@ impl Transcoder {
             job_id,
             ffmpeg_start.elapsed().as_secs_f64()
         );
-        let mut reader = BufReader::new(stderr).lines();
+        let mut reader = LossyLines::new(stderr);
         let mut kill_rx = kill_rx;
         let mut killed = false;
         let mut stalled: Option<String> = None;
@@ -569,6 +578,32 @@ impl Transcoder {
     }
 }
 
+/// The lines of FFmpeg's output. File names and tags in it need not be UTF-8.
+struct LossyLines<R> {
+    output: BufReader<R>,
+    /// Kept between calls: a read that is given up midway goes on here.
+    line: Vec<u8>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> LossyLines<R> {
+    fn new(output: R) -> Self {
+        Self {
+            output: BufReader::new(output),
+            line: Vec::new(),
+        }
+    }
+    async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        self.output.read_until(b'\n', &mut self.line).await?;
+        if self.line.is_empty() {
+            return Ok(None);
+        }
+        let line = std::mem::take(&mut self.line);
+        let line = line.strip_suffix(b"\n").unwrap_or(&line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        Ok(Some(String::from_utf8_lossy(line).into_owned()))
+    }
+}
+
 /// FFmpeg switches to software decoding when the GPU's decoder gives up, and
 /// then fails because the filters were set up for frames on the GPU.
 fn lost_the_gpu_decoder(result: &Result<()>) -> bool {
@@ -632,5 +667,26 @@ mod tests {
         // Only the timestamp grows.
         assert!(!watchdog.observe(&tick(101, 2000, 4.5), start + Duration::from_secs(1650)));
         assert!(watchdog.observe(&tick(101, 2000, 4.5), start + Duration::from_secs(2251)));
+    }
+
+    #[tokio::test]
+    async fn bytes_that_are_not_text_do_not_end_the_output() -> Result<()> {
+        let output: &[u8] = b"first\r\ntitle : Am\xe9lie\nlast";
+        let mut lines = LossyLines::new(output);
+        let mut read = Vec::new();
+        while let Some(line) = lines.next_line().await? {
+            read.push(line);
+        }
+        assert_eq!(read, ["first", "title : Am\u{fffd}lie", "last"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancel_that_stopped_nothing_can_be_forgotten() {
+        let transcoder = Transcoder::new();
+        transcoder.cancel_job(1);
+        transcoder.forget_pending_cancel(1);
+        let pending = transcoder.pending_cancels.lock();
+        assert!(pending.is_ok_and(|pending| pending.is_empty()));
     }
 }

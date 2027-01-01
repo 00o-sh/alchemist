@@ -126,6 +126,24 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **A cancel sticks.** A job cancelled during its test clips was queued again,
+  and one cancelled during its last checks was finished anyway, with its
+  original deleted. Both now end as cancelled.
+- **Two files with the same name keep both conversions.** `Film.mkv` and
+  `Film.mp4` in one folder share the name of their output, so the second could
+  replace the first, whose original was already gone. The second is now skipped.
+  With `replace_strategy = "keep"`, a video or subtitle file that appears during
+  the encode is kept as well.
+- **A strange character no longer hangs an encode.** When FFmpeg printed a tag
+  that is not UTF-8, its output was not read any more, and the job could stand
+  still for good.
+- "Clear history" only deletes finished jobs. It used to delete queued and
+  running ones too.
+- Analyzing a file again starts from scratch: finished parts of the earlier
+  encode could be taken over. Running jobs are left alone.
+- A file that changes while it is being converted is not given to a second
+  worker.
+- The list of files with health problems opens again.
 - **An original that was replaced meanwhile is kept.** When Radarr or Sonarr
   put a better file of the same name in place during a conversion, that new
   file could be deleted as if it were the one that had been converted. The

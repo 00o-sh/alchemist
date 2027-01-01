@@ -432,6 +432,7 @@ impl Db {
                         (SELECT vmaf_score FROM encode_stats WHERE job_id = j.id) as vmaf_score,
                         j.created_at, j.updated_at,
                         j.input_metadata_json,
+                        j.source_device,
                         j.health_issues
                  FROM jobs j
                  WHERE j.archived = 0
@@ -563,6 +564,22 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_file(db_path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn files_with_health_issues_are_listed() -> Result<()> {
+        let db = Db::new(":memory:").await?;
+        db.enqueue_job(
+            Path::new("/m/a.mkv"),
+            Path::new("/m/a.out.mkv"),
+            SystemTime::UNIX_EPOCH,
+        )
+        .await?;
+        sqlx::query("UPDATE jobs SET health_issues = 'broken'")
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(db.get_jobs_with_health_issues().await?.len(), 1);
         Ok(())
     }
 }

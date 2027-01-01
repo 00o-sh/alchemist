@@ -402,7 +402,7 @@ paths:
           $ref: "#/components/responses/Problem"
   /api/v1/jobs/clear-history:
     post:
-      summary: Archive terminal jobs from history
+      summary: Delete finished jobs from history
       responses:
         "200":
           $ref: "#/components/responses/Ok"

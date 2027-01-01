@@ -824,6 +824,9 @@ struct FinalizeFailureContext<'a> {
     temp_output_path: &'a Path,
 }
 
+/// Held while a finished encode takes its final name.
+static PROMOTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const RESUME_STRATEGY_SEGMENT_V1: &str = "segment_v1";
 const RESUME_SESSION_STATUS_ACTIVE: &str = "active";
 const RESUME_SESSION_STATUS_SEGMENTS_COMPLETE: &str = "segments_complete";
@@ -2769,18 +2772,18 @@ impl Pipeline {
             return Ok(());
         }
 
-        if output_path.exists() && !file_settings.should_replace_existing_output() {
-            tracing::info!(
-                "Job {}: Output exists and replace_strategy is keep. Skipping.",
-                job.id
-            );
-            self.record_job_decision(job.id, "skip", "Output already exists")
-                .await;
+        if let Some(reason) = self
+            .output_taken(job.id, &output_path, &file_settings)
+            .await
+        {
+            tracing::info!("Job {}: {reason}. Skipping.", job.id);
+            self.record_job_decision(job.id, "skip", &reason).await;
             let _ = self
                 .update_job_state(job.id, crate::db::JobState::Skipped)
                 .await;
             return Ok(());
         }
+        self.orchestrator.forget_pending_cancel(job.id);
 
         if temp_output_path.exists()
             && let Err(err) = std::fs::remove_file(&temp_output_path)
@@ -3498,6 +3501,15 @@ impl Pipeline {
             return Err(e);
         }
 
+        // A cancelled job stays cancelled, so nobody is told otherwise.
+        if matches!(
+            status,
+            crate::db::JobState::Encoding | crate::db::JobState::Remuxing
+        ) && self.should_stop_job(job_id).await?
+        {
+            return Ok(());
+        }
+
         // Remove from cancel_requested if it's a terminal state
         match status {
             crate::db::JobState::Completed
@@ -3554,6 +3566,41 @@ impl Pipeline {
             ));
         };
         Ok(job.status == crate::db::JobState::Cancelled)
+    }
+
+    /// Why there must not be a new file at `output`, if there is a reason.
+    async fn output_taken(
+        &self,
+        job_id: i64,
+        output: &Path,
+        settings: &crate::db::FileSettings,
+    ) -> Option<String> {
+        if !output.exists() {
+            return None;
+        }
+        if !settings.should_replace_existing_output() {
+            return Some("Output already exists".to_string());
+        }
+        // The other file's original may be gone, and this would be its only copy.
+        match self.db.output_made_by_another_job(job_id, output).await {
+            Ok(false) => None,
+            Ok(true) => Some("Output already exists for another file of the same name".to_string()),
+            Err(err) => Some(format!(
+                "Output already exists and could not be checked: {err}"
+            )),
+        }
+    }
+
+    /// Ends a finished encode without using it, as `state`.
+    async fn drop_encode(
+        &self,
+        job_id: i64,
+        context: &FinalizeJobContext<'_>,
+        state: crate::db::JobState,
+    ) -> Result<()> {
+        let _ = std::fs::remove_file(context.temp_output_path);
+        cleanup_temp_subtitle_output(job_id, context.plan).await;
+        self.update_job_state(job_id, state).await
     }
 
     fn promote_temp_artifact(&self, temp_path: &Path, final_path: &Path) -> Result<()> {
@@ -4064,6 +4111,28 @@ impl Pipeline {
             }
         }
 
+        // One at a time, so that two files with the same output name cannot both
+        // find it free.
+        let promotion = PROMOTION.lock().await;
+        if self.orchestrator.is_cancel_requested(job_id).await
+            || self.should_stop_job(job_id).await?
+        {
+            tracing::info!("Job {job_id} was cancelled during its last checks.");
+            return self
+                .drop_encode(job_id, &context, crate::db::JobState::Cancelled)
+                .await;
+        }
+        let file_settings = self.db.get_file_settings().await?;
+        if let Some(reason) = self
+            .output_taken(job_id, context.output_path, &file_settings)
+            .await
+        {
+            self.record_job_decision(job_id, "skip", &reason).await;
+            return self
+                .drop_encode(job_id, &context, crate::db::JobState::Skipped)
+                .await;
+        }
+
         let encode_speed = if encode_duration > 0.0 && media_duration > 0.0 {
             media_duration / encode_duration
         } else {
@@ -4114,6 +4183,18 @@ impl Pipeline {
         if !context.plan.subtitles.sidecar_outputs().is_empty() {
             let mut promoted_sidecars: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
             for sidecar_output in context.plan.subtitles.sidecar_outputs() {
+                if sidecar_output.final_path.exists()
+                    && !file_settings.should_replace_existing_output()
+                {
+                    let _ = std::fs::remove_file(&sidecar_output.temp_path);
+                    picture_unconfirmed.get_or_insert_with(|| {
+                        format!(
+                            "its subtitles were not saved, as {} already exists",
+                            sidecar_output.final_path.display()
+                        )
+                    });
+                    continue;
+                }
                 if let Err(err) = self
                     .promote_temp_artifact(&sidecar_output.temp_path, &sidecar_output.final_path)
                 {
@@ -4158,6 +4239,7 @@ impl Pipeline {
             );
             return Err(e);
         }
+        drop(promotion);
         let _ = self
             .event_channels
             .jobs
@@ -4246,6 +4328,14 @@ impl Pipeline {
                 return;
             }
             // The checks above take minutes, so look again right before.
+            if !self
+                .db
+                .get_file_settings()
+                .await
+                .is_ok_and(|settings| settings.delete_source)
+            {
+                return;
+            }
             if !FileStamp::of(input_path).is_ok_and(|now| now == context.source) {
                 let message = "Source kept: it was replaced while its conversion was being checked";
                 tracing::warn!(job_id, "{message}");
@@ -6670,6 +6760,129 @@ mod tests {
             finalize_with_picture_check(24, vec![tonemap]).await?,
             (true, true, crate::db::JobState::Completed)
         );
+        Ok(())
+    }
+
+    /// Finishes an encode of film.mkv after `before` has run. Returns what is in
+    /// the output afterwards, whether the original exists, and the job's state.
+    async fn finalize_after(
+        strategy: &str,
+        before: impl AsyncFnOnce(&Pipeline, &Job, &Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<(Option<String>, bool, crate::db::JobState)> {
+        let root = std::env::temp_dir().join(format!("alchemist_final_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root)?;
+        let (input, output) = (root.join("film.mkv"), root.join("film-alchemist.mkv"));
+        make_test_video(40, 8, &input)?;
+        let db = Arc::new(Db::new(root.join("test.db").to_string_lossy().as_ref()).await?);
+        sqlx::query("UPDATE file_settings SET delete_source = 1, replace_strategy = ?")
+            .bind(strategy)
+            .execute(&db.pool)
+            .await?;
+        db.enqueue_job(&input, &output, SystemTime::UNIX_EPOCH)
+            .await?;
+        let job = db
+            .get_job_by_input_path(input.to_string_lossy().as_ref())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing queued job"))?;
+        db.update_job_status(job.id, crate::db::JobState::Encoding)
+            .await?;
+        let temp_output = temp_output_path_for(&output, job.id);
+        make_test_video(40, 24, &temp_output)?;
+        let pipeline = test_pipeline(db.clone(), false);
+        let plan = cpu_h264_plan(24);
+        let analysis = FfmpegAnalyzer.analyze(&input).await?;
+        let result = pipeline
+            .build_execution_result_for_output(job.id, &plan, &temp_output)
+            .await;
+        let id = job.id;
+        before(&pipeline, &job, &output).await?;
+        let context = FinalizeJobContext {
+            source: FileStamp::of(&input)?,
+            execution_result: &result,
+            output_path: &output,
+            temp_output_path: &temp_output,
+            plan: &plan,
+            bypass_quality_gates: true,
+            encode_secs: 1.0,
+            encode_started_at: chrono::Utc::now(),
+            attempt_number: 1,
+            metadata: &analysis.metadata,
+        };
+        pipeline.finalize_job(job, &input, context).await?;
+        assert!(!temp_output.exists());
+        let state = db
+            .get_job_by_id(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing job"))?
+            .status;
+        let content = std::fs::read(&output)
+            .ok()
+            .map(|content| String::from_utf8(content).unwrap_or_else(|_| "video".to_string()));
+        let found = (content, input.exists(), state);
+        drop(pipeline);
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(found)
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_the_last_checks_is_kept() -> anyhow::Result<()> {
+        if !ffmpeg_ready() {
+            return Ok(());
+        }
+        let found = finalize_after("replace", async |pipeline, job, _| {
+            pipeline.orchestrator.add_cancel_request(job.id).await;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(found, (None, true, crate::db::JobState::Cancelled));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_conversion_of_another_film_is_never_replaced() -> anyhow::Result<()> {
+        if !ffmpeg_ready() {
+            return Ok(());
+        }
+        let found = finalize_after("replace", async |pipeline, _, output| {
+            let other = output.with_file_name("film.mp4");
+            pipeline
+                .db
+                .enqueue_job(&other, output, SystemTime::UNIX_EPOCH)
+                .await?;
+            let other = pipeline
+                .db
+                .get_job_by_input_path(other.to_string_lossy().as_ref())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing job"))?;
+            pipeline
+                .db
+                .update_job_status(other.id, crate::db::JobState::Completed)
+                .await?;
+            std::fs::write(output, "the other film")?;
+            Ok(())
+        })
+        .await?;
+        let kept = Some("the other film".to_string());
+        assert_eq!(found, (kept, true, crate::db::JobState::Skipped));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_file_that_appeared_meanwhile_is_only_replaced_when_wanted() -> anyhow::Result<()> {
+        if !ffmpeg_ready() {
+            return Ok(());
+        }
+        let appears = async |_: &Pipeline, _: &Job, output: &Path| {
+            std::fs::write(output, "somebody's file")?;
+            Ok(())
+        };
+        let kept = Some("somebody's file".to_string());
+        let found = finalize_after("keep", appears).await?;
+        assert_eq!(found, (kept, true, crate::db::JobState::Skipped));
+        let found = finalize_after("replace", appears).await?;
+        let replaced = Some("video".to_string());
+        assert_eq!(found, (replaced, false, crate::db::JobState::Completed));
         Ok(())
     }
 
