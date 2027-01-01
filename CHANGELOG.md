@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **What nobody watches goes first.** With `queue_order = "unwatched_first"`
+  (Settings → Transcoding), films and shows that nobody played in the last 12
+  months are converted first, and what people watch comes last. It needs
+  Tautulli.
 - **Tautulli.** With `[integrations.tautulli]` set, the Intelligence page shows
   on which devices AV1 files play as they are and where Plex converts them. The
   watch history is offered over the API and MCP (`watch_history`, `playback`).

@@ -99,10 +99,21 @@ macro_rules! expected_savings_sql {
     };
 }
 
+/// Files that are played, or of which that is not known, come last.
+macro_rules! unwatched_first_sql {
+    () => {
+        concat!(
+            "COALESCE(recently_played, 1) ASC, ",
+            expected_savings_sql!()
+        )
+    };
+}
+
 fn queue_order_sql(order: QueueOrder) -> &'static str {
     match order {
         QueueOrder::Added => queue_order_sql!(""),
         QueueOrder::BiggestSavings => queue_order_sql!(expected_savings_sql!()),
+        QueueOrder::UnwatchedFirst => queue_order_sql!(unwatched_first_sql!()),
     }
 }
 
@@ -1700,6 +1711,39 @@ impl Db {
         Ok(())
     }
 
+    /// Notes which queued files belong to something that was played lately.
+    /// Returns how many are not.
+    pub async fn note_recently_played(&self, played: impl Fn(&str) -> bool) -> Result<usize> {
+        let queued: Vec<(i64, String, Option<bool>)> = sqlx::query_as(
+            "SELECT id, input_path, recently_played FROM jobs
+             WHERE status = 'queued' AND archived = 0",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut unwatched = 0;
+        let mut changed = Vec::new();
+        for (id, path, before) in queued {
+            let played = played(&path);
+            unwatched += usize::from(!played);
+            if before != Some(played) {
+                changed.push((id, played));
+            }
+        }
+        if !changed.is_empty() {
+            let mut tx =
+                super::retry_while_busy(|| self.pool.begin_with("BEGIN IMMEDIATE")).await?;
+            for (id, played) in changed {
+                sqlx::query("UPDATE jobs SET recently_played = ? WHERE id = ?")
+                    .bind(played)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+        }
+        Ok(unwatched)
+    }
+
     /// Every finished conversion still in the list, newest first.
     pub async fn converted_files(&self) -> Result<Vec<ConvertedFile>> {
         Ok(sqlx::query_as(
@@ -2322,6 +2366,55 @@ mod tests {
             claimed.push(job.id);
         }
         assert_eq!(claimed, [ids[3], ids[2], ids[1], ids[0]]);
+
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn what_nobody_played_goes_first() -> anyhow::Result<()> {
+        let db_path =
+            std::env::temp_dir().join(format!("alchemist_unwatched_{}.db", rand::random::<u64>()));
+        let db = Db::new(db_path.to_string_lossy().as_ref()).await?;
+        let mut ids = Vec::new();
+        for (name, gigabytes) in [
+            ("friends.mkv", 60),
+            ("old-small.mkv", 20),
+            ("old-big.mkv", 40),
+        ] {
+            let output = format!("out-{name}");
+            db.enqueue_job(Path::new(name), Path::new(&output), SystemTime::UNIX_EPOCH)
+                .await?;
+            let job = db.get_job_by_input_path(name).await?;
+            let id = job.ok_or_else(|| anyhow::anyhow!("missing job"))?.id;
+            ids.push(id);
+            let size = gigabytes * 1_000_000_000_i64;
+            sqlx::query("UPDATE jobs SET input_metadata_json = ? WHERE id = ?")
+                .bind(format!(
+                    r#"{{"size_bytes":{size},"duration_secs":7200.0,"width":1920,"height":1080,"fps":24.0}}"#
+                ))
+                .bind(id)
+                .execute(&db.pool)
+                .await?;
+        }
+        let order = QueueOrder::UnwatchedFirst;
+        // Nothing is known yet: the biggest savings first.
+        let next = db.get_next_job(order).await?.map(|job| job.id);
+        assert_eq!(next, Some(ids[0]));
+
+        let unwatched = db
+            .note_recently_played(|path| path.starts_with("friends"))
+            .await?;
+        assert_eq!(unwatched, 2);
+        let mut claimed = Vec::new();
+        while let Some(job) = db
+            .claim_next_job_with_mode(crate::config::EngineMode::Throughput, order)
+            .await?
+        {
+            claimed.push(job.id);
+        }
+        assert_eq!(claimed, [ids[2], ids[1], ids[0]]);
 
         drop(db);
         let _ = std::fs::remove_file(db_path);
