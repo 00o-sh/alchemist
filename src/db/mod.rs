@@ -21,7 +21,6 @@ use crate::error::{AlchemistError, Result};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
-use std::path::Path;
 use std::time::Duration;
 use tokio::time::timeout;
 use tracing::info;
@@ -119,7 +118,7 @@ where
 /// Lets only the owner read the database, which holds credentials. SQLite gives
 /// the files beside it the same mode.
 #[cfg(unix)]
-fn keep_private(database: &Path) {
+fn keep_private(database: &std::path::Path) {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let created = std::fs::OpenOptions::new()
         .append(true)
@@ -140,7 +139,7 @@ fn keep_private(database: &Path) {
         {
             tracing::warn!(
                 "Others may be able to read {}: {err}",
-                Path::new(&file).display()
+                std::path::Path::new(&file).display()
             );
         }
     }
@@ -178,7 +177,7 @@ impl Db {
 
         #[cfg(unix)]
         if !is_in_memory_db(db_path) {
-            keep_private(Path::new(db_path));
+            keep_private(std::path::Path::new(db_path));
         }
 
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

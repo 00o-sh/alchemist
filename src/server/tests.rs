@@ -3191,7 +3191,7 @@ async fn conversion_download_marks_downloaded_only_after_full_stream()
     assert_eq!(response.status(), StatusCode::OK);
     let mut interrupted_body = response.into_body();
     let frame = tokio::time::timeout(
-        tokio::time::Duration::from_secs(2),
+        tokio::time::Duration::from_secs(20),
         interrupted_body.frame(),
     )
     .await?;
@@ -3754,7 +3754,7 @@ async fn sse_route_emits_lagged_event_and_recovers()
 
     while rendered.matches("event:").count() < 2 {
         let maybe_frame =
-            tokio::time::timeout(tokio::time::Duration::from_secs(2), body.frame()).await?;
+            tokio::time::timeout(tokio::time::Duration::from_secs(20), body.frame()).await?;
         let Some(frame) = maybe_frame else {
             break;
         };

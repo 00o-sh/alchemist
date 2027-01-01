@@ -107,6 +107,44 @@ jobs:
           path: target/debug/
           retention-days: 3
 
+  # Every feature has to work on Windows too, and the servers that run this
+  # fork are all Linux, so nobody would notice. macOS is in macos.yml.
+  rust-test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_CACHE_SIZE: 2G
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      - name: Install FFmpeg
+        run: choco install ffmpeg --yes --no-progress
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: rust-windows
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings -D clippy::unwrap_used -D clippy::expect_used
+
+      - name: Run tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --all-targets --no-fail-fast -- --test-threads=4
+
   frontend-check:
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
@@ -250,7 +288,7 @@ jobs:
   passed:
     name: ci / passed
     if: always() && github.event_name != 'push'
-    needs: [rust-check, rust-test, frontend-check, e2e-reliability]
+    needs: [rust-check, rust-test, rust-test-windows, frontend-check, e2e-reliability]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

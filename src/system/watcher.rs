@@ -323,7 +323,7 @@ impl FileWatcher {
             };
             if let Err(e) = watcher.watch(&watch_path.path, mode) {
                 error!("Failed to watch {:?}: {}", watch_path.path, e);
-                failures.push(format!("{:?}: {e}", watch_path.path));
+                failures.push(format!("{}: {e}", watch_path.path.display()));
             }
         }
 

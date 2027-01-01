@@ -284,6 +284,7 @@ mod tests {
         assert!(!library.trash_folder().exists(), "nothing left behind");
         assert!(library.db.list_trash().await?.is_empty());
         assert!(library.converted.exists());
+        library.db.pool.close().await;
         std::fs::remove_dir_all(library.root)?;
         Ok(())
     }
@@ -315,6 +316,7 @@ mod tests {
         restore(&library.db, left[0].id, 3_000).await?;
         assert!(renamed.exists() && library.original.exists());
         assert!(library.db.list_trash().await?.is_empty());
+        library.db.pool.close().await;
         std::fs::remove_dir_all(library.root)?;
         Ok(())
     }
@@ -333,6 +335,7 @@ mod tests {
         delete(&library.db, item.id).await?;
         assert!(!Path::new(&item.trash_path).exists());
         assert!(library.db.list_trash().await?.is_empty());
+        library.db.pool.close().await;
         std::fs::remove_dir_all(library.root)?;
         Ok(())
     }
@@ -353,6 +356,7 @@ mod tests {
         library.db.add_trash_item(&item).await?;
         empty_expired(&library.db, 10).await?;
         assert!(library.converted.exists());
+        library.db.pool.close().await;
         std::fs::remove_dir_all(library.root)?;
         Ok(())
     }
@@ -381,6 +385,7 @@ mod tests {
         assert!(restore(&library.db, listed[0].id, 1).await.is_err());
         assert!(delete(&library.db, listed[0].id).await.is_err());
         assert!(elsewhere.join("Film.mkv").exists());
+        library.db.pool.close().await;
         std::fs::remove_dir_all(library.root)?;
         Ok(())
     }

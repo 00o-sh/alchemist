@@ -1763,18 +1763,24 @@ mod tests {
 
     #[test]
     fn exclude_paths_cover_folders_and_names() {
-        let patterns: Vec<String> = ["/movies/The Flash (2023)", "BDMV", "*-trailer.*", " "]
+        // A full path on Windows starts with a drive.
+        let flash = if cfg!(windows) {
+            r"C:\movies\The Flash (2023)"
+        } else {
+            "/movies/The Flash (2023)"
+        };
+        let patterns: Vec<String> = [flash, "BDMV", "*-trailer.*", " "]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let hit = |path: &str| excluded_by(&patterns, Path::new(path)).map(str::to_string);
 
         assert_eq!(
-            hit("/movies/The Flash (2023)/STREAM/1.m2ts").as_deref(),
-            Some("/movies/The Flash (2023)")
+            hit(&format!("{flash}/STREAM/1.m2ts")).as_deref(),
+            Some(flash)
         );
         // A folder whose name only starts the same is a different folder.
-        assert_eq!(hit("/movies/The Flash (2023) Extended/a.mkv"), None);
+        assert_eq!(hit(&format!("{flash} Extended/a.mkv")), None);
         assert_eq!(hit("/tv/Show/bdmv/a.mkv").as_deref(), Some("BDMV"));
         assert_eq!(
             hit("/movies/A/A-Trailer.mkv").as_deref(),
