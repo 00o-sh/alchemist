@@ -3083,7 +3083,7 @@ async fn restore_validation_accepts_downloaded_backup_snapshot()
     let payload: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
     assert_eq!(payload["valid"], true);
-    assert_eq!(payload["schema_version"], "20");
+    assert_eq!(payload["schema_version"], "21");
     assert_eq!(payload["min_compatible_version"], "0.2.5");
     assert_eq!(payload["job_count"], 1);
     assert!(payload["migration_count"].as_i64().unwrap_or(0) > 0);
@@ -5959,6 +5959,48 @@ async fn mcp_write_tools_act_on_the_running_engine_for_full_access_tokens()
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
     assert_eq!(status["status"], "draining");
 
+    cleanup_paths(&[config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restored_original_is_not_converted_again()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let (state, app, config_path, db_path) = build_test_app(false, 8, |_| {}).await?;
+    let token = create_session(state.db.as_ref()).await?;
+    let library = temp_path("alchemist_trash_api", "dir");
+    std::fs::create_dir_all(&library)?;
+    let film = library.join("film.mkv");
+    std::fs::write(&film, "film")?;
+    let item =
+        crate::media::trash::put(&state.db, std::slice::from_ref(&library), &film, 1, 3, 0).await?;
+
+    let call = async |method: Method, path: String| {
+        app.clone()
+            .oneshot(auth_request(method, &path, &token, Body::empty()))
+            .await
+    };
+    let response = call(Method::GET, "/api/v1/trash".to_string()).await?;
+    let listed: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+    assert_eq!(listed[0]["original_path"], item.original_path);
+
+    let response = call(Method::POST, format!("/api/v1/trash/{}/restore", item.id)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(film.exists());
+    assert!(
+        state
+            .config
+            .read()
+            .await
+            .scanner
+            .exclude_paths
+            .contains(&item.original_path)
+    );
+    let response = call(Method::DELETE, format!("/api/v1/trash/{}", item.id)).await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    std::fs::remove_dir_all(library)?;
     cleanup_paths(&[config_path, db_path]);
     Ok(())
 }

@@ -864,6 +864,25 @@ async fn run() -> Result<()> {
     ));
     notification_manager.start_listener(&event_channels);
 
+    {
+        let trash_db = db.clone();
+        tokio::spawn(async move {
+            let mut hourly = tokio::time::interval(tokio::time::Duration::from_secs(60 * 60));
+            loop {
+                hourly.tick().await;
+                let now = chrono::Utc::now().timestamp();
+                match alchemist::media::trash::empty_expired(&trash_db, now).await {
+                    Ok((0, _)) => {}
+                    Ok((count, bytes)) => info!(
+                        "Deleted {count} file(s) from the trash, {:.1} GB",
+                        bytes as f64 / 1e9
+                    ),
+                    Err(err) => error!("Failed to empty the trash: {err}"),
+                }
+            }
+        });
+    }
+
     let maintenance_db = db.clone();
     let maintenance_config = config.clone();
     tokio::spawn(async move {

@@ -110,6 +110,25 @@ const OPERATIONS: &[Operation] = &[
         "Duplicate files, wasteful audio, commentary tracks and remux candidates (the Intelligence page).",
     ),
     read(
+        "trash",
+        "/trash",
+        "Replaced originals that wait to be deleted, with the time each one goes.",
+    ),
+    change(
+        "trash_restore",
+        Verb::Post,
+        "/trash/{id}/restore",
+        Input::None,
+        "Put a file from the trash back. An original trades places with its conversion and is not converted again.",
+    ),
+    change(
+        "trash_delete",
+        Verb::Delete,
+        "/trash/{id}",
+        Input::None,
+        "Delete one file in the trash for good.",
+    ),
+    read(
         "library_health",
         "/library/health",
         "Summary of the last library health check.",
@@ -336,7 +355,7 @@ const OPERATIONS: &[Operation] = &[
         Verb::Post,
         "/settings/files",
         Input::Changes,
-        "Change file settings. delete_source = true deletes originals after a successful encode.",
+        "Change file settings. delete_source = true deletes originals after a successful encode, trash_days > 0 keeps them that many days first.",
     ),
     read(
         "settings_hardware",

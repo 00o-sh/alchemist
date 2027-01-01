@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **A trash folder for originals.** `[files] trash_days` (Settings → Output and
+  files) keeps each original for some days instead of deleting it at once, and a
+  click puts it back in place of the conversion. Off by default.
 - **Right names after a conversion.** With `rename_files = true` under
   `[integrations.radarr]` or `[integrations.sonarr]`, Alchemist has the new file
   renamed after the naming scheme there, so a name no longer says HEVC and

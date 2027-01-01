@@ -13,6 +13,7 @@ pub mod settings;
 pub mod sse;
 pub mod stats;
 pub mod system;
+mod trash;
 pub mod webhooks;
 pub mod wizard;
 
@@ -711,6 +712,12 @@ fn app_router(state: Arc<AppState>) -> Router {
             "/api/system/hardware/probe-log",
             get(get_hardware_probe_log_handler),
         )
+        .route("/api/trash", get(trash::list_trash_handler))
+        .route("/api/trash/{id}", delete(trash::delete_trash_handler))
+        .route(
+            "/api/trash/{id}/restore",
+            post(trash::restore_trash_handler),
+        )
         .route(
             "/api/library/intelligence",
             get(library_intelligence_handler),
@@ -945,6 +952,9 @@ fn v1_api_router() -> Router<Arc<AppState>> {
             get(get_hardware_probe_log_handler),
         )
         .route("/library/intelligence", get(library_intelligence_handler))
+        .route("/trash", get(trash::list_trash_handler))
+        .route("/trash/{id}", delete(trash::delete_trash_handler))
+        .route("/trash/{id}/restore", post(trash::restore_trash_handler))
         .route("/library/preview", post(preview_library_path_handler))
         .route("/library/reanalyze", post(reanalyze_library_root_handler))
         .route("/library/health", get(library_health_handler))
