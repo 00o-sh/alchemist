@@ -313,13 +313,13 @@ fn is_episode(file: &Path) -> bool {
 impl Played {
     /// Which of them `file` belongs to, by the folder it has in its library:
     /// "/tv/Friends (1994)/Season 01/…" is Friends. An episode is never taken
-    /// for a film of the same name.
-    pub fn find(&self, libraries: &[PathBuf], file: &Path) -> Option<Watched> {
+    /// for a film of the same name. `None` when the file is in no library, so
+    /// that nothing can be said about it.
+    pub fn find(&self, libraries: &[PathBuf], file: &Path) -> Option<Option<Watched>> {
         let inside = libraries
             .iter()
             .filter_map(|library| file.strip_prefix(library).ok())
-            .min_by_key(|inside| inside.as_os_str().len())
-            .unwrap_or(file);
+            .min_by_key(|inside| inside.as_os_str().len())?;
         let mut parts = inside.components();
         let first = Path::new(parts.next()?.as_os_str());
         // A film right in the library folder goes by its own name.
@@ -329,13 +329,13 @@ impl Played {
             first.file_stem()
         };
         let title = plain_title(&name?.to_string_lossy());
-        if !is_episode(file) && self.movies.contains(&title) {
+        Some(if !is_episode(file) && self.movies.contains(&title) {
             Some(Watched::Movie)
         } else if self.shows.contains(&title) {
             Some(Watched::Show)
         } else {
             None
-        }
+        })
     }
 }
 
@@ -483,7 +483,9 @@ pub(crate) mod tests {
             .await
             .map_err(anyhow::Error::msg)?;
         let libraries = [PathBuf::from("/tv"), PathBuf::from("/movies")];
-        let find = |path: &str| played.find(&libraries, Path::new(path));
+        let elsewhere = Path::new("/other/Friends (1994)/Season 01/Friends - S01E01.mkv");
+        assert_eq!(played.find(&libraries, elsewhere), None);
+        let find = |path: &str| played.find(&libraries, Path::new(path)).flatten();
         assert_eq!(
             find("/tv/Friends (1994)/Season 01/Friends - S01E01.mkv"),
             Some(Watched::Show)

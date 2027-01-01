@@ -236,6 +236,8 @@ pub struct RunServerArgs {
         Arc<tokio::sync::Mutex<Option<(serde_json::Value, std::time::Instant)>>>,
     pub library_health_scan_in_progress: Arc<AtomicBool>,
     pub update_install_in_progress: Arc<AtomicBool>,
+    /// Held while the settings change, here or in config.toml.
+    pub config_update_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 const DEFAULT_SERVER_PORT: u16 = 3000;
@@ -330,6 +332,7 @@ pub async fn run_server(args: RunServerArgs) -> Result<()> {
         library_intelligence_cache,
         library_health_scan_in_progress,
         update_install_in_progress,
+        config_update_lock,
     } = args;
     #[cfg(not(feature = "embed-web"))]
     {
@@ -394,7 +397,7 @@ pub async fn run_server(args: RunServerArgs) -> Result<()> {
     let state = Arc::new(AppState {
         db,
         config,
-        config_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+        config_update_lock,
         agent,
         transcoder,
         scheduler,

@@ -632,6 +632,18 @@ fn shell_escape(value: &str) -> String {
     }
 }
 
+/// The container as the extension of a file name. It becomes part of a path.
+pub(crate) fn container_extension(container: &str) -> Result<String> {
+    let extension = container.trim().to_ascii_lowercase();
+    let plain = extension.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    if !plain || !(1..=5).contains(&extension.len()) {
+        return Err(AlchemistError::Config(format!(
+            "'{container}' is not a file type"
+        )));
+    }
+    Ok(extension)
+}
+
 fn normalize_settings(
     analysis: &MediaAnalysis,
     settings: &ConversionSettings,
@@ -640,7 +652,7 @@ fn normalize_settings(
     if normalized.output_container.trim().is_empty() {
         normalized.output_container = "mkv".to_string();
     }
-    normalized.output_container = normalized.output_container.trim().to_ascii_lowercase();
+    normalized.output_container = container_extension(&normalized.output_container)?;
     normalized.video.codec = normalized.video.codec.trim().to_ascii_lowercase();
     normalized.video.mode = normalized.video.mode.trim().to_ascii_lowercase();
     normalized.video.hdr_mode = normalized.video.hdr_mode.trim().to_ascii_lowercase();
@@ -1020,5 +1032,15 @@ mod tests {
         let result = normalize_settings(&analysis, &settings);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_container_is_a_plain_file_extension() {
+        for name in ["mkv", " MP4 ", "webm", "m2ts"] {
+            assert!(container_extension(name).is_ok(), "{name}");
+        }
+        for name in ["", "../x", "a/b", "a\\b", "mkv.exe", "c:", "toolong"] {
+            assert!(container_extension(name).is_err(), "{name}");
+        }
     }
 }

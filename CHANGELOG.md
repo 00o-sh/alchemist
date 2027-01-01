@@ -134,6 +134,19 @@ All notable changes to this project will be documented in this file.
   replace the first, whose original was already gone. The second is now skipped.
   With `replace_strategy = "keep"`, a video or subtitle file that appears during
   the encode is kept as well.
+- **Settings saved twice in a row stay saved.** While config.toml was being
+  read again after the first change, a second one could be undone.
+- **"Leave what people watch alone" is stricter.** A file that is in none of the
+  library folders counted as not watched, and so did a file with an old answer
+  that is queued again. Both now wait until it is known.
+- `--reset-auth` ends API tokens too, and is not done again when Alchemist
+  updates itself.
+- config.toml and the database can only be read by the user Alchemist runs as.
+  They hold API keys.
+- A wrong duration or a huge `concurrent_jobs` in a file no longer fills the
+  memory or ends the server, and neither does a file that makes ffprobe print
+  without end.
+- The file type of a manual conversion must be a plain file extension.
 - **A strange character no longer hangs an encode.** When FFmpeg printed a tag
   that is not UTF-8, its output was not read any more, and the job could stand
   still for good.

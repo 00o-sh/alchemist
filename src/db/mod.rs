@@ -21,6 +21,7 @@ use crate::error::{AlchemistError, Result};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+use std::path::Path;
 use std::time::Duration;
 use tokio::time::timeout;
 use tracing::info;
@@ -115,6 +116,36 @@ where
     write().await
 }
 
+/// Lets only the owner read the database, which holds credentials. SQLite gives
+/// the files beside it the same mode.
+#[cfg(unix)]
+fn keep_private(database: &Path) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let created = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(database);
+    if let Err(err) = created {
+        // Opening it says what is wrong.
+        tracing::debug!("Could not create {}: {err}", database.display());
+        return;
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = database.as_os_str().to_owned();
+        file.push(suffix);
+        let result = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+        if let Err(err) = result
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                "Others may be able to read {}: {err}",
+                Path::new(&file).display()
+            );
+        }
+    }
+}
+
 impl Db {
     /// Starts a transaction that writes. A plain `begin()` only asks for the
     /// write lock at its first write, and fails at once, without waiting, if
@@ -144,6 +175,11 @@ impl Db {
         } else {
             DB_MAX_CONNECTIONS
         };
+
+        #[cfg(unix)]
+        if !is_in_memory_db(db_path) {
+            keep_private(Path::new(db_path));
+        }
 
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(max_connections)

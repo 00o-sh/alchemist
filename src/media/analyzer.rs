@@ -37,17 +37,46 @@ const FFPROBE_ANALYZE_ARGS: &[&str] = &[
 const ANALYZER_REPORT_CACHE_SCHEMA: &str = "analysis_report_v8";
 static FFPROBE_VERSION_MARKER: OnceCell<String> = OnceCell::const_new();
 
+/// More than any real file makes ffprobe print. A crafted one could fill the
+/// memory, and again after every restart.
+const MOST_PROBE_OUTPUT: u64 = 256 * 1024 * 1024;
+
+/// Like `Command::output`, but gives up when more than `most` bytes come.
+async fn limited_output(command: &mut Command, most: u64) -> std::io::Result<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let pipe = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+    let mut out = child.stdout.take().ok_or_else(pipe)?.take(most + 1);
+    let mut err = child.stderr.take().ok_or_else(pipe)?.take(most + 1);
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))?;
+    if stdout.len() as u64 > most || stderr.len() as u64 > most {
+        return Err(std::io::Error::other("it prints far too much"));
+    }
+    Ok(std::process::Output {
+        status: child.wait().await?,
+        stdout,
+        stderr,
+    })
+}
+
 async fn run_ffprobe(args: &[&str], path: &Path) -> Result<std::process::Output> {
     // kill_on_drop: dropping the `output()` future on timeout must take the
     // hung child with it, or every slow-mount hang leaks a process holding
     // the input file open (RG-22).
     match tokio::time::timeout(
         std::time::Duration::from_secs(FFPROBE_TIMEOUT_SECS),
-        Command::new("ffprobe")
-            .kill_on_drop(true)
-            .args(args)
-            .arg(path)
-            .output(),
+        limited_output(
+            Command::new("ffprobe")
+                .kill_on_drop(true)
+                .args(args)
+                .arg(path),
+            MOST_PROBE_OUTPUT,
+        ),
     )
     .await
     {
@@ -2434,5 +2463,19 @@ mod tests {
         assert_eq!(metadata.format.duration, "");
         assert_eq!(metadata.format.size, "");
         assert_eq!(metadata.format.bit_rate, "");
+    }
+
+    #[tokio::test]
+    async fn a_program_that_prints_without_end_is_stopped() -> std::io::Result<()> {
+        // Prints its version over some lines.
+        let ffprobe = || {
+            let mut command = Command::new("ffprobe");
+            command.arg("-version").kill_on_drop(true);
+            command
+        };
+        let output = limited_output(&mut ffprobe(), 1 << 20).await?;
+        assert!(output.status.success() && output.stdout.len() > 100);
+        assert!(limited_output(&mut ffprobe(), 100).await.is_err());
+        Ok(())
     }
 }

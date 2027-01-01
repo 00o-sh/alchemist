@@ -55,7 +55,7 @@ impl Agent {
     ) -> Self {
         // Read config asynchronously to avoid blocking atomic in async runtime
         let config_read = config.read().await;
-        let concurrent_jobs = config_read.transcode.concurrent_jobs;
+        let concurrent_jobs = config_read.transcode.concurrent_jobs.min(MOST_JOBS);
         let engine_mode = config_read.system.engine_mode;
         drop(config_read);
 
@@ -596,6 +596,7 @@ impl Agent {
     /// more permits than requested (TD-25). Reductions may wait here while
     /// in-flight jobs release permits; that serialization is the point.
     pub async fn set_concurrent_jobs(&self, new_limit: usize) {
+        let new_limit = new_limit.min(MOST_JOBS);
         if new_limit == 0 {
             return;
         }
@@ -1025,6 +1026,10 @@ impl Agent {
 
 /// Maximum total encode attempts (including the first) for a transient failure
 /// before the job is left in the Failed state.
+/// The most jobs at a time. Far more than any machine can use, and a typing
+/// error in config.toml would otherwise end the server at every start.
+const MOST_JOBS: usize = 64;
+
 const MAX_TRANSIENT_ATTEMPTS: i32 = 3;
 
 /// Capped exponential backoff before requeueing a transient failure. Holding the
@@ -1075,7 +1080,7 @@ mod concurrency_tests {
     use super::*;
     use crate::system::hardware::{HardwareInfo, ProbeSummary, Vendor};
 
-    async fn test_agent(
+    pub(super) async fn test_agent(
         concurrent_jobs: usize,
     ) -> std::result::Result<Agent, Box<dyn std::error::Error>> {
         let db_path = std::env::temp_dir().join(format!(
@@ -1413,6 +1418,17 @@ mod analysis_pass_tests {
         assert!(agent.analysis_blocks_encodes().await);
         *agent.engine_mode.write().await = crate::config::EngineMode::Throughput;
         assert!(!agent.analysis_blocks_encodes().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_absurd_number_of_jobs_does_not_end_the_server()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let agent = super::concurrency_tests::test_agent(usize::MAX).await?;
+        assert_eq!(agent.concurrent_jobs_limit(), MOST_JOBS);
+        agent.set_concurrent_jobs(1).await;
+        agent.set_concurrent_jobs(usize::MAX).await;
+        assert_eq!(agent.concurrent_jobs_limit(), MOST_JOBS);
         Ok(())
     }
 

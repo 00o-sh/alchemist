@@ -451,6 +451,9 @@ impl Db {
         sqlx::query("DELETE FROM sessions")
             .execute(&self.pool)
             .await?;
+        sqlx::query("DELETE FROM api_tokens")
+            .execute(&self.pool)
+            .await?;
         sqlx::query("DELETE FROM users").execute(&self.pool).await?;
         Ok(())
     }
@@ -580,6 +583,41 @@ mod tests {
             .execute(&db.pool)
             .await?;
         assert_eq!(db.get_jobs_with_health_issues().await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resetting_the_login_ends_api_tokens_too() -> Result<()> {
+        let db = Db::new(":memory:").await?;
+        db.create_api_token("mine", "secret", ApiTokenAccessLevel::FullAccess)
+            .await?;
+        assert!(db.get_active_api_token("secret").await?.is_some());
+        db.reset_auth().await?;
+        assert!(db.get_active_api_token("secret").await?.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_owner_can_read_the_database()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("alchemist_mode_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("alchemist.db");
+        let modes = || -> std::io::Result<Vec<u32>> {
+            std::fs::read_dir(&dir)?
+                .map(|file| Ok(file?.metadata()?.permissions().mode() & 0o777))
+                .collect()
+        };
+        let db = Db::new(path.to_string_lossy().as_ref()).await?;
+        assert!(modes()?.iter().all(|mode| *mode == 0o600), "{:?}", modes()?);
+        drop(db);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        let db = Db::new(path.to_string_lossy().as_ref()).await?;
+        assert!(modes()?.iter().all(|mode| *mode == 0o600), "{:?}", modes()?);
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

@@ -370,7 +370,7 @@ pub fn spawn_update_helper(staged: &StagedUpdate, backup_path: &Path) -> Result<
         .staging_dir
         .join(format!("alchemist-{}.rollback", crate::version::current()));
     let log_path = staged.staging_dir.join("alchemist-update.log");
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let args = relaunch_args(std::env::args_os().skip(1));
 
     write_helper_script(&helper_path)?;
 
@@ -836,6 +836,11 @@ fn first_number_in(value: &str) -> Option<u64> {
         })
 }
 
+/// What the new version is started with. A reset of the login is done once.
+fn relaunch_args(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    args.filter(|arg| arg != "--reset-auth").collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,5 +957,11 @@ mod tests {
         let public_key = general_purpose::STANDARD.encode(signing_key.verifying_key().to_bytes());
 
         assert!(verify_signed_manifest(&manifest, &public_key).is_ok());
+    }
+
+    #[test]
+    fn an_update_does_not_reset_the_login_again() {
+        let args = ["--reset-auth", "--debug-flags"].map(std::ffi::OsString::from);
+        assert_eq!(relaunch_args(args.into_iter()), ["--debug-flags"]);
     }
 }
