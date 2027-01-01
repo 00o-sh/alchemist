@@ -813,7 +813,7 @@ fn mask_string(value: &mut String) {
 }
 
 /// Mask every outbound secret in a config: notification target secrets, the
-/// legacy `notifications.discord_webhook`, and the Radarr/Sonarr API keys.
+/// legacy `notifications.discord_webhook`, and the API keys of integrations.
 /// Used by every path that returns a config (settings bundle, raw config
 /// editor, the `config_updated` SSE event).
 pub fn mask_config_secrets(config: &mut Config) {
@@ -830,24 +830,27 @@ pub fn mask_config_secrets(config: &mut Config) {
     {
         mask_string(&mut connection.api_key);
     }
+    if let Some(tautulli) = config.integrations.tautulli.as_mut() {
+        mask_string(&mut tautulli.api_key);
+    }
 }
 
-/// Restore a masked Radarr/Sonarr API key from the stored connection when its
-/// URL is unchanged.
-fn restore_arr_api_key(
+/// Restore the masked API key of an integration from the stored connection when
+/// its URL is unchanged. Both connections are given as URL and key.
+fn restore_integration_key(
     name: &str,
-    connection: Option<&mut crate::config::ArrConnection>,
-    stored: Option<&crate::config::ArrConnection>,
+    connection: Option<(&String, &mut String)>,
+    stored: Option<(&String, &String)>,
 ) -> std::result::Result<(), MaskedSecretError> {
-    let Some(connection) = connection else {
+    let Some((url, api_key)) = connection else {
         return Ok(());
     };
-    if connection.api_key != MASKED_SECRET {
+    if api_key != MASKED_SECRET {
         return Ok(());
     }
     match stored {
-        Some(prior) if prior.url.trim() == connection.url.trim() => {
-            connection.api_key.clone_from(&prior.api_key);
+        Some((prior_url, prior_key)) if prior_url.trim() == url.trim() => {
+            api_key.clone_from(prior_key);
             Ok(())
         }
         Some(_) => Err(MaskedSecretError::integration(format!(
@@ -884,15 +887,21 @@ pub fn restore_masked_config_secrets(
             .discord_webhook
             .clone_from(&stored.notifications.discord_webhook);
     }
-    restore_arr_api_key(
-        "radarr",
-        payload.integrations.radarr.as_mut(),
-        stored.integrations.radarr.as_ref(),
-    )?;
-    restore_arr_api_key(
-        "sonarr",
-        payload.integrations.sonarr.as_mut(),
-        stored.integrations.sonarr.as_ref(),
+    let (payload, stored) = (&mut payload.integrations, &stored.integrations);
+    for (name, connection, prior) in [
+        ("radarr", payload.radarr.as_mut(), stored.radarr.as_ref()),
+        ("sonarr", payload.sonarr.as_mut(), stored.sonarr.as_ref()),
+    ] {
+        restore_integration_key(
+            name,
+            connection.map(|c| (&c.url, &mut c.api_key)),
+            prior.map(|c| (&c.url, &c.api_key)),
+        )?;
+    }
+    restore_integration_key(
+        "tautulli",
+        payload.tautulli.as_mut().map(|c| (&c.url, &mut c.api_key)),
+        stored.tautulli.as_ref().map(|c| (&c.url, &c.api_key)),
     )?;
     Ok(())
 }
@@ -947,7 +956,7 @@ pub fn mask_raw_config_secrets(raw_toml: &str) -> Result<String> {
         .get_mut("integrations")
         .and_then(toml::Value::as_table_mut)
     {
-        for name in ["radarr", "sonarr"] {
+        for name in ["radarr", "sonarr", "tautulli"] {
             if let Some(connection) = integrations
                 .get_mut(name)
                 .and_then(toml::Value::as_table_mut)
@@ -1207,11 +1216,17 @@ mod tests {
         let mut stored = Config::default();
         stored.integrations.radarr = Some(arr("http://radarr:7878", "RADARRKEY"));
         stored.integrations.sonarr = Some(arr("http://sonarr:8989", "SONARRKEY"));
+        stored.integrations.tautulli = Some(crate::config::TautulliConnection {
+            url: "http://tautulli:8181".to_string(),
+            api_key: "TAUTULLIKEY".to_string(),
+        });
 
         let mut masked = stored.clone();
         mask_config_secrets(&mut masked);
         let text = serde_json::to_string(&masked).unwrap_or_default();
-        assert!(!text.contains("RADARRKEY") && !text.contains("SONARRKEY"));
+        for key in ["RADARRKEY", "SONARRKEY", "TAUTULLIKEY"] {
+            assert!(!text.contains(key), "{key}");
+        }
 
         let mut round_trip = masked.clone();
         assert_eq!(
@@ -1221,6 +1236,14 @@ mod tests {
         assert_eq!(
             round_trip.integrations.radarr.map(|c| c.api_key).as_deref(),
             Some("RADARRKEY")
+        );
+        assert_eq!(
+            round_trip
+                .integrations
+                .tautulli
+                .map(|c| c.api_key)
+                .as_deref(),
+            Some("TAUTULLIKEY")
         );
 
         let mut redirected = masked;
@@ -1500,6 +1523,10 @@ config_json = { bot_token = "123:TELEGRAMSECRET", chat_id = "42" }
 [integrations.radarr]
 url = "http://radarr:7878"
 api_key = "RADARRKEY"
+
+[integrations.tautulli]
+url = "http://tautulli:8181"
+api_key = "TAUTULLIKEY"
 "#;
         let masked = match mask_raw_config_secrets(raw) {
             Ok(masked) => masked,
@@ -1507,6 +1534,7 @@ api_key = "RADARRKEY"
         };
         assert!(!masked.contains("TELEGRAMSECRET"), "{masked}");
         assert!(!masked.contains("RADARRKEY"), "{masked}");
+        assert!(!masked.contains("TAUTULLIKEY"), "{masked}");
         assert!(masked.contains("chat_id = \"42\""), "{masked}");
         assert!(masked.contains("http://radarr:7878"), "{masked}");
         // Document order is kept.

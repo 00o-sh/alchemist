@@ -709,6 +709,7 @@ pub(crate) mod tests {
             IntegrationsConfig {
                 radarr: Some(radarr),
                 sonarr: None,
+                tautulli: None,
             },
             asked,
         ))
@@ -865,6 +866,7 @@ pub(crate) mod tests {
                 local_root: None,
                 rename_files: false,
             }),
+            tautulli: None,
         };
         tokio::spawn(async move { axum::serve(listener, app).await });
 

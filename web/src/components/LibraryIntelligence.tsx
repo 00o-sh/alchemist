@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { withErrorBoundary } from "./ErrorBoundary";
 import { apiJson, isApiError } from "../lib/api";
 import { showToast } from "../lib/toast";
+import PlaybackInsight from "./PlaybackInsight";
 import ConfirmDialog from "./ui/ConfirmDialog";
 import { JobDetailModal } from "./jobs/JobDetailModal";
 import { getStatusBadge } from "./jobs/jobStatusBadge";
@@ -199,6 +200,8 @@ export default function LibraryIntelligence() {
                             </div>
                         ))}
                     </dl>
+
+                    <PlaybackInsight />
 
                     {Object.entries(groupedRecommendations).map(([type, recommendations]) => (
                         <section key={type} className="space-y-3">

@@ -179,6 +179,17 @@ title, and tells them when it has replaced a file.
 | `local_root` | string | optional | The same folder as Alchemist sees it |
 | `rename_files` | bool | `false` | After a conversion, have the new file renamed after the naming scheme there. Without it, a name with the codec in it keeps the old codec. The quality (such as Remux-2160p) and the edition stay those of the original either way |
 
+## `[integrations.tautulli]`
+
+With Tautulli, the Intelligence page shows whether AV1 files play as they are or
+are converted by Plex, by device. The watch history is offered over the API and
+MCP.
+
+| Field | Type | Default | Description |
+|------|------|---------|-------------|
+| `url` | string | none | Address as Alchemist reaches it, such as `http://tautulli:8181` |
+| `api_key` | string | none | API key from Tautulli's Settings → Web Interface, masked when read back |
+
 ## `[mcp]`
 
 | Field | Type | Default | Description |
