@@ -1290,7 +1290,7 @@ mod tests {
     /// A loopback SMTP server for a single connection. It returns every byte
     /// it read: the SMTP lines, then, in the TLS modes, the raw ClientHello
     /// record (after which it hangs up, so the client's handshake fails).
-    /// If nothing connects within 5 seconds it returns what it has. `None`
+    /// If nothing connects in time it returns what it has. `None`
     /// where the sandbox denies loopback sockets (the caller skips its test).
     async fn spawn_smtp_recorder(
         mode: SmtpRecorderMode,
@@ -1305,8 +1305,14 @@ mod tests {
         let addr = listener.local_addr()?;
         let handle = tokio::spawn(async move {
             let mut seen = Vec::new();
+            // The client reads the certificates of the system first, and that
+            // can take a Windows machine more than 5 seconds.
+            let patience = match mode {
+                SmtpRecorderMode::StartTls | SmtpRecorderMode::ImplicitTls => 45,
+                _ => 5,
+            };
             let Ok(Ok((socket, _))) =
-                tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+                tokio::time::timeout(Duration::from_secs(patience), listener.accept()).await
             else {
                 return seen;
             };
@@ -1405,7 +1411,7 @@ mod tests {
         let manager = manager.with_dns_override("mail.invalid", vec![addr.ip()]);
 
         let result = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             manager.send_test(&email_target("mail.invalid", addr.port(), "none")),
         )
         .await?;
@@ -1436,7 +1442,7 @@ mod tests {
         let manager = manager.with_dns_override("mixed.invalid", vec![public, addr.ip()]);
 
         let result = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             manager.send_test(&email_target("mixed.invalid", addr.port(), "none")),
         )
         .await?;
@@ -1470,7 +1476,7 @@ mod tests {
         let manager = manager.with_dns_override("mail.invalid", vec![addr.ip()]);
 
         let result = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             manager.send_test(&email_target("mail.invalid", addr.port(), "tls")),
         )
         .await?;
@@ -1500,7 +1506,7 @@ mod tests {
         let manager = manager.with_dns_override("mail.invalid", vec![addr.ip()]);
 
         let result = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             manager.send_test(&email_target("mail.invalid", addr.port(), "starttls")),
         )
         .await?;
