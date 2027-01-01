@@ -374,6 +374,21 @@ Storage-focused recommendations: duplicates, remux
 opportunities, wasteful audio layouts, and
 commentary/descriptive-track cleanup candidates.
 
+### `GET /api/v1/arr/files`
+Converted files with the quality Radarr or Sonarr has for
+each, and the name it would give it. Query: `search`,
+`page`, `limit`.
+
+### `POST /api/v1/arr/rename`
+Have Radarr and Sonarr rename converted files after their
+naming schemes, in the background. Body: `{"job_ids": [1]}`,
+or `{}` for every converted file. Files whose original is
+still there are left out.
+
+### `POST /api/v1/arr/quality`
+Set the quality Radarr or Sonarr has for converted files.
+Body: `{"job_ids": [1], "quality": "Remux-2160p"}`.
+
 ### `GET /api/v1/library/health`
 Current Library Doctor summary.
 

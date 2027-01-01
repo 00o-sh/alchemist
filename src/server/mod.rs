@@ -1,5 +1,6 @@
 //! HTTP server module: routes, state, middleware, and API handlers.
 
+mod arr;
 pub mod auth;
 pub mod conversion;
 mod duplicates;
@@ -712,6 +713,9 @@ fn app_router(state: Arc<AppState>) -> Router {
             "/api/system/hardware/probe-log",
             get(get_hardware_probe_log_handler),
         )
+        .route("/api/arr/files", get(arr::list_arr_files_handler))
+        .route("/api/arr/rename", post(arr::rename_arr_files_handler))
+        .route("/api/arr/quality", post(arr::set_arr_quality_handler))
         .route("/api/trash", get(trash::list_trash_handler))
         .route("/api/trash/{id}", delete(trash::delete_trash_handler))
         .route(
@@ -952,6 +956,9 @@ fn v1_api_router() -> Router<Arc<AppState>> {
             get(get_hardware_probe_log_handler),
         )
         .route("/library/intelligence", get(library_intelligence_handler))
+        .route("/arr/files", get(arr::list_arr_files_handler))
+        .route("/arr/rename", post(arr::rename_arr_files_handler))
+        .route("/arr/quality", post(arr::set_arr_quality_handler))
         .route("/trash", get(trash::list_trash_handler))
         .route("/trash/{id}", delete(trash::delete_trash_handler))
         .route("/trash/{id}/restore", post(trash::restore_trash_handler))

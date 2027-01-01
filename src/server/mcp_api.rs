@@ -109,6 +109,31 @@ const OPERATIONS: &[Operation] = &[
         "/library/intelligence",
         "Duplicate files, wasteful audio, commentary tracks and remux candidates (the Intelligence page).",
     ),
+    Operation {
+        name: "arr_files",
+        method: Verb::Get,
+        path: "/arr/files",
+        reads: true,
+        query: &["search", "page", "limit"],
+        input: Input::None,
+        description: "Converted files with the quality Radarr or Sonarr has for each, and the name it would give it. new_name is null when the name is right.",
+    },
+    change(
+        "arr_rename",
+        Verb::Post,
+        "/arr/rename",
+        Input::Object("{job_ids?: [..]}, {} for every converted file"),
+        "Have Radarr and Sonarr rename converted files after their naming schemes, in the background. Files whose original is still there are left out.",
+    ),
+    change(
+        "arr_quality",
+        Verb::Post,
+        "/arr/quality",
+        Input::Object(
+            "{job_ids: [..], quality}, quality by its name in Radarr or Sonarr, such as Remux-2160p",
+        ),
+        "Set the quality that Radarr or Sonarr has for converted files. Media files are untouched.",
+    ),
     read(
         "trash",
         "/trash",

@@ -121,6 +121,14 @@ pub struct Job {
     pub source_device: Option<String>,
 }
 
+/// A finished conversion and the file it was made from.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ConvertedFile {
+    pub id: i64,
+    pub input_path: String,
+    pub output_path: String,
+}
+
 /// Where a job stands with its quality setting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QualityState {

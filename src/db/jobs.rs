@@ -1700,6 +1700,17 @@ impl Db {
         Ok(())
     }
 
+    /// Every finished conversion still in the list, newest first.
+    pub async fn converted_files(&self) -> Result<Vec<ConvertedFile>> {
+        Ok(sqlx::query_as(
+            "SELECT id, input_path, output_path FROM jobs
+             WHERE status = 'completed' AND archived = 0
+             ORDER BY updated_at DESC, id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn has_job_with_output_path(&self, path: &str) -> Result<bool> {
         let row: Option<(i64,)> =
             sqlx::query_as("SELECT 1 FROM jobs WHERE output_path = ? AND archived = 0 LIMIT 1")

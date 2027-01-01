@@ -31,6 +31,14 @@ impl ArrKind {
         }
     }
 
+    /// Where the files are, and the name of the title id in requests.
+    fn files_endpoint(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Radarr => ("moviefile", "movieId"),
+            Self::Sonarr => ("episodefile", "seriesId"),
+        }
+    }
+
     fn connection(self, integrations: &IntegrationsConfig) -> Option<&ArrConnection> {
         match self {
             Self::Radarr => integrations.radarr.as_ref(),
@@ -161,31 +169,58 @@ async fn titles(kind: ArrKind, connection: &ArrConnection) -> Option<Vec<CachedT
     Some(titles)
 }
 
-/// The Radarr/Sonarr title whose folder contains `file`, trying Radarr first.
-async fn title_for(
-    integrations: &IntegrationsConfig,
-    file: &Path,
-) -> Option<(ArrKind, CachedTitle)> {
-    for (kind, connection) in [
-        (ArrKind::Radarr, integrations.radarr.as_ref()),
-        (ArrKind::Sonarr, integrations.sonarr.as_ref()),
-    ] {
-        let Some(connection) = connection else {
+/// Files that belong to one film or series.
+pub struct TitleFiles {
+    kind: ArrKind,
+    title: CachedTitle,
+    pub files: Vec<PathBuf>,
+}
+
+/// Sorts `files` by the Radarr or Sonarr title whose folder they are in, trying
+/// Radarr first. Files of neither are left out.
+pub async fn by_title(integrations: &IntegrationsConfig, files: &[PathBuf]) -> Vec<TitleFiles> {
+    let mut groups: Vec<TitleFiles> = Vec::new();
+    let mut left: Vec<&PathBuf> = files.iter().collect();
+    for kind in [ArrKind::Radarr, ArrKind::Sonarr] {
+        let Some(connection) = kind.connection(integrations) else {
             continue;
         };
         let Some(titles) = titles(kind, connection).await else {
             continue;
         };
-        // The longest matching folder wins, in case folders nest.
-        if let Some(title) = titles
-            .into_iter()
-            .filter(|title| file.starts_with(&title.local_path))
-            .max_by_key(|title| title.local_path.as_os_str().len())
-        {
-            return Some((kind, title));
-        }
+        let first = groups.len();
+        left.retain(|file| {
+            // The longest matching folder wins, in case folders nest.
+            let Some(title) = titles
+                .iter()
+                .filter(|title| file.starts_with(&title.local_path))
+                .max_by_key(|title| title.local_path.as_os_str().len())
+            else {
+                return true;
+            };
+            match groups[first..]
+                .iter_mut()
+                .find(|group| group.title.id == title.id)
+            {
+                Some(group) => group.files.push(file.to_path_buf()),
+                None => groups.push(TitleFiles {
+                    kind,
+                    title: title.clone(),
+                    files: vec![file.to_path_buf()],
+                }),
+            }
+            false
+        });
     }
-    None
+    groups
+}
+
+async fn title_for(
+    integrations: &IntegrationsConfig,
+    file: &Path,
+) -> Option<(ArrKind, CachedTitle)> {
+    let group = by_title(integrations, &[file.to_path_buf()]).await.pop()?;
+    Some((group.kind, group.title))
 }
 
 /// ISO 639-2 code of the original language of the title `file` belongs to,
@@ -282,10 +317,7 @@ async fn files_of(
     connection: &ArrConnection,
     title: &CachedTitle,
 ) -> Option<Vec<serde_json::Value>> {
-    let (endpoint, title_key) = match kind {
-        ArrKind::Radarr => ("moviefile", "movieId"),
-        ArrKind::Sonarr => ("episodefile", "seriesId"),
-    };
+    let (endpoint, title_key) = kind.files_endpoint();
     let files = ask(kind, connection, |client, base| {
         client
             .get(format!("{base}/{endpoint}"))
@@ -340,17 +372,201 @@ async fn keep_details(
         .find(|entry| is_file(connection, entry, file))?["id"]
         .as_i64()?;
     details.insert("id".to_string(), id.into());
-    let endpoint = match kind {
-        ArrKind::Radarr => "moviefile",
-        ArrKind::Sonarr => "episodefile",
-    };
+    change_files(kind, connection, &[details.into()]).await
+}
+
+/// Sets details of files. Each entry has the `id` of a file and what to change.
+async fn change_files(
+    kind: ArrKind,
+    connection: &ArrConnection,
+    changes: &[serde_json::Value],
+) -> Option<()> {
+    let (endpoint, _) = kind.files_endpoint();
     ask(kind, connection, |client, base| {
-        client
-            .put(format!("{base}/{endpoint}/bulk"))
-            .json(&[details])
+        client.put(format!("{base}/{endpoint}/bulk")).json(changes)
     })
     .await?;
     Some(())
+}
+
+/// What Radarr or Sonarr has for a file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct KnownFile {
+    pub app: &'static str,
+    pub quality: Option<String>,
+    /// The name it would get, if that is not the one it has.
+    pub new_name: Option<String>,
+}
+
+impl TitleFiles {
+    /// The files that are not named after the naming scheme: file id and new
+    /// path by current path.
+    async fn new_names(
+        &self,
+        connection: &ArrConnection,
+    ) -> Option<HashMap<PathBuf, (i64, PathBuf)>> {
+        let (_, title_key) = self.kind.files_endpoint();
+        let proposals = ask(self.kind, connection, |client, base| {
+            client
+                .get(format!("{base}/rename"))
+                .query(&[(title_key, self.title.id)])
+        })
+        .await?;
+        let file_key = match self.kind {
+            ArrKind::Radarr => "movieFileId",
+            ArrKind::Sonarr => "episodeFileId",
+        };
+        // Paths in it are relative to the folder of the title.
+        let folder = &self.title.local_path;
+        Some(
+            proposals
+                .as_array()?
+                .iter()
+                .filter_map(|proposal| {
+                    Some((
+                        folder.join(proposal["existingPath"].as_str()?),
+                        (
+                            proposal[file_key].as_i64()?,
+                            folder.join(proposal["newPath"].as_str()?),
+                        ),
+                    ))
+                })
+                .collect(),
+        )
+    }
+
+    /// What Radarr or Sonarr has for these files.
+    pub async fn known(&self, integrations: &IntegrationsConfig) -> HashMap<PathBuf, KnownFile> {
+        let Some(connection) = self.kind.connection(integrations) else {
+            return HashMap::new();
+        };
+        let entries = files_of(self.kind, connection, &self.title)
+            .await
+            .unwrap_or_default();
+        let new_names = self.new_names(connection).await.unwrap_or_default();
+        self.files
+            .iter()
+            .filter_map(|file| {
+                let entry = entries
+                    .iter()
+                    .find(|entry| is_file(connection, entry, file))?;
+                let known = KnownFile {
+                    app: match self.kind {
+                        ArrKind::Radarr => "radarr",
+                        ArrKind::Sonarr => "sonarr",
+                    },
+                    quality: entry["quality"]["quality"]["name"]
+                        .as_str()
+                        .map(str::to_string),
+                    new_name: new_names
+                        .get(file)
+                        .and_then(|(_, path)| path.file_name())
+                        .map(|name| name.to_string_lossy().into_owned()),
+                };
+                Some((file.clone(), known))
+            })
+            .collect()
+    }
+
+    /// Has these files renamed after the naming scheme. Other files of the
+    /// title are left alone. Returns the old and new path of each renamed file.
+    pub async fn rename(&self, integrations: &IntegrationsConfig) -> Vec<(PathBuf, PathBuf)> {
+        let Some(connection) = self.kind.connection(integrations) else {
+            return Vec::new();
+        };
+        let mut new_names = self.new_names(connection).await.unwrap_or_default();
+        new_names.retain(|file, _| self.files.contains(file));
+        if new_names.is_empty() {
+            return Vec::new();
+        }
+        let (_, title_key) = self.kind.files_endpoint();
+        let ids: Vec<i64> = new_names.values().map(|(id, _)| *id).collect();
+        let rename = command(
+            self.kind,
+            connection,
+            serde_json::json!({
+                "name": "RenameFiles",
+                title_key: self.title.id,
+                "files": ids,
+            }),
+        )
+        .await;
+        if let Some(rename) = rename {
+            finished(self.kind, connection, rename).await;
+        }
+        // The disk has the last word: a command can fail halfway.
+        new_names
+            .into_iter()
+            .map(|(file, (_, renamed))| (file, renamed))
+            .filter(|(file, renamed)| renamed.is_file() && (file == renamed || !file.exists()))
+            .inspect(|(file, renamed)| {
+                tracing::info!(
+                    "{:?} renamed {} to {}",
+                    self.kind,
+                    file.display(),
+                    renamed.display()
+                );
+            })
+            .collect()
+    }
+
+    /// Sets the quality of these files, by its name in Radarr or Sonarr.
+    /// Returns how many files it was set on.
+    pub async fn set_quality(
+        &self,
+        integrations: &IntegrationsConfig,
+        quality: &str,
+    ) -> Result<usize, String> {
+        let kind = self.kind;
+        let no_answer = || format!("{kind:?} did not answer; see the log");
+        let connection = kind.connection(integrations).ok_or_else(no_answer)?;
+        let definitions = ask(kind, connection, |client, base| {
+            client.get(format!("{base}/qualitydefinition"))
+        })
+        .await
+        .ok_or_else(no_answer)?;
+        let qualities: Vec<&serde_json::Value> = definitions
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|definition| &definition["quality"])
+            .collect();
+        let wanted = qualities
+            .iter()
+            .find(|entry| entry["name"].as_str() == Some(quality))
+            .ok_or_else(|| {
+                let names: Vec<&str> = qualities
+                    .iter()
+                    .filter_map(|entry| entry["name"].as_str())
+                    .collect();
+                format!(
+                    "{kind:?} has no quality named {quality}. It has: {}",
+                    names.join(", ")
+                )
+            })?;
+        let changes: Vec<serde_json::Value> = files_of(kind, connection, &self.title)
+            .await
+            .ok_or_else(no_answer)?
+            .into_iter()
+            .filter(|entry| {
+                self.files
+                    .iter()
+                    .any(|file| is_file(connection, entry, file))
+            })
+            .map(|entry| {
+                // Keeps the revision (Proper, Repack).
+                let mut quality = entry["quality"].clone();
+                quality["quality"] = (*wanted).clone();
+                serde_json::json!({ "id": entry["id"], "quality": quality })
+            })
+            .collect();
+        if !changes.is_empty() {
+            change_files(kind, connection, &changes)
+                .await
+                .ok_or_else(no_answer)?;
+        }
+        Ok(changes.len())
+    }
 }
 
 /// Tells Radarr or Sonarr that `file` took the place of a title's file, and has
@@ -368,17 +584,9 @@ pub async fn after_replacement(
 ) -> Option<PathBuf> {
     let (kind, title) = title_for(integrations, file).await?;
     let connection = kind.connection(integrations)?;
-    let (refresh, title_key, file_key) = match kind {
-        ArrKind::Radarr => (
-            serde_json::json!({ "name": "RefreshMovie", "movieIds": [title.id] }),
-            "movieId",
-            "movieFileId",
-        ),
-        ArrKind::Sonarr => (
-            serde_json::json!({ "name": "RefreshSeries", "seriesId": title.id }),
-            "seriesId",
-            "episodeFileId",
-        ),
+    let refresh = match kind {
+        ArrKind::Radarr => serde_json::json!({ "name": "RefreshMovie", "movieIds": [title.id] }),
+        ArrKind::Sonarr => serde_json::json!({ "name": "RefreshSeries", "seriesId": title.id }),
     };
     let refresh = command(kind, connection, refresh).await?;
     tracing::info!("Asked {kind:?} to rescan {}", file.display());
@@ -401,53 +609,27 @@ pub async fn after_replacement(
         return None;
     }
 
-    let proposals = ask(kind, connection, |client, base| {
-        client
-            .get(format!("{base}/rename"))
-            .query(&[(title_key, title.id)])
-    })
-    .await?;
-    // Paths in it are relative to the folder of the title. Other files of the
-    // title are not ours to rename.
-    let proposal = proposals.as_array()?.iter().find(|proposal| {
-        proposal["existingPath"]
-            .as_str()
-            .is_some_and(|path| title.local_path.join(path) == file)
-    })?;
-    let renamed = title.local_path.join(proposal["newPath"].as_str()?);
-    let rename = command(
+    let group = TitleFiles {
         kind,
-        connection,
-        serde_json::json!({
-            "name": "RenameFiles",
-            title_key: title.id,
-            "files": [proposal[file_key].as_i64()?],
-        }),
-    )
-    .await?;
-    if !finished(kind, connection, rename).await || !renamed.is_file() {
-        return None;
-    }
-    tracing::info!(
-        "{kind:?} renamed {} to {}",
-        file.display(),
-        renamed.display()
-    );
+        title,
+        files: vec![file.to_path_buf()],
+    };
+    let (_, renamed) = group.rename(integrations).await.pop()?;
     Some(renamed)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::extract::{Json, Query, State};
     use axum::routing::{get, post, put};
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex as StdMutex};
 
-    type Asked = Arc<StdMutex<Vec<Value>>>;
+    pub(crate) type Asked = Arc<StdMutex<Vec<Value>>>;
 
     /// A Radarr with one film, and the commands it was given.
-    async fn radarr(
+    pub(crate) async fn radarr(
         film: PathBuf,
         rename_files: bool,
     ) -> anyhow::Result<(IntegrationsConfig, Asked)> {
@@ -484,6 +666,12 @@ mod tests {
                          "quality": {"quality": {"name": "WEBDL-2160p"}}},
                     ])))
                 }),
+            )
+            .route(
+                "/api/v3/qualitydefinition",
+                get(|| std::future::ready(Json(json!([
+                    {"quality": {"id": 31, "name": "Remux-2160p"}},
+                ])))),
             )
             .route(
                 "/api/v3/moviefile/bulk",
@@ -526,7 +714,7 @@ mod tests {
         ))
     }
 
-    fn film_folder() -> anyhow::Result<PathBuf> {
+    pub(crate) fn film_folder() -> anyhow::Result<PathBuf> {
         let film = std::env::temp_dir().join(format!("alchemist_arr_{}", rand::random::<u64>()));
         std::fs::create_dir_all(&film)?;
         std::fs::write(film.join("old HEVC.mkv"), "film")?;
@@ -587,6 +775,133 @@ mod tests {
             Some(&json!("RenameFiles"))
         );
         std::fs::remove_dir_all(film)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_quality_is_set_by_name() -> anyhow::Result<()> {
+        let film = film_folder()?;
+        let (integrations, asked) = radarr(film.clone(), false).await?;
+        let groups = by_title(&integrations, &[film.join("old HEVC.mkv")]).await;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].set_quality(&integrations, "Remux-2160p").await,
+            Ok(1)
+        );
+        assert_eq!(
+            asked.lock().map(|asked| asked.clone()).unwrap_or_default(),
+            [json!([{"id": 2, "quality": {"quality": {"id": 31, "name": "Remux-2160p"}}}])]
+        );
+        let unknown = groups[0].set_quality(&integrations, "Remux").await;
+        assert!(unknown.is_err_and(|err| err.contains("It has: Remux-2160p")));
+        std::fs::remove_dir_all(film)?;
+        Ok(())
+    }
+
+    /// Episodes of one series are renamed together, and only those asked for.
+    #[tokio::test]
+    async fn sonarr_renames_episodes_of_a_series_at_once() -> anyhow::Result<()> {
+        let show = std::env::temp_dir().join(format!("alchemist_arr_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(show.join("Season 01"))?;
+        let episode = |name: &str| show.join("Season 01").join(name);
+        for name in ["a HEVC.mkv", "b HEVC.mkv", "c HEVC.mkv"] {
+            std::fs::write(episode(name), "episode")?;
+        }
+        let asked = Asked::default();
+        let (folder, season) = (show.clone(), show.join("Season 01"));
+        let files = season.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/v3/series",
+                get(move || std::future::ready(Json(json!([{"id": 3, "path": folder}])))),
+            )
+            .route(
+                "/api/v3/episodefile",
+                get(move || {
+                    std::future::ready(Json(json!([
+                        {"id": 11, "path": files.join("a HEVC.mkv"),
+                         "quality": {"quality": {"name": "WEBDL-1080p"}}},
+                    ])))
+                }),
+            )
+            .route(
+                "/api/v3/rename",
+                get(|Query(query): Query<HashMap<String, String>>| {
+                    assert_eq!(query.get("seriesId").map(String::as_str), Some("3"));
+                    std::future::ready(Json(json!([
+                        {"episodeFileId": 11, "existingPath": "Season 01/a HEVC.mkv", "newPath": "Season 01/a AV1.mkv"},
+                        {"episodeFileId": 12, "existingPath": "Season 01/b HEVC.mkv", "newPath": "Season 01/b AV1.mkv"},
+                        {"episodeFileId": 13, "existingPath": "Season 01/c HEVC.mkv", "newPath": "Season 01/c AV1.mkv"},
+                    ])))
+                }),
+            )
+            .route(
+                "/api/v3/command",
+                post(move |State(asked): State<Asked>, Json(command): Json<Value>| async move {
+                    for name in ["a", "b"] {
+                        let _ = std::fs::rename(
+                            season.join(format!("{name} HEVC.mkv")),
+                            season.join(format!("{name} AV1.mkv")),
+                        );
+                    }
+                    if let Ok(mut asked) = asked.lock() {
+                        asked.push(command);
+                    }
+                    Json(json!({"id": 5}))
+                }),
+            )
+            .route(
+                "/api/v3/command/5",
+                get(|| std::future::ready(Json(json!({"status": "completed"})))),
+            )
+            .with_state(asked.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let integrations = IntegrationsConfig {
+            radarr: None,
+            sonarr: Some(ArrConnection {
+                url: format!("http://{}", listener.local_addr()?),
+                api_key: "key".to_string(),
+                remote_root: None,
+                local_root: None,
+                rename_files: false,
+            }),
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let wanted = [episode("a HEVC.mkv"), episode("b HEVC.mkv")];
+        let groups = by_title(&integrations, &wanted).await;
+        assert_eq!(groups.len(), 1);
+        let known = groups[0].known(&integrations).await;
+        assert_eq!(
+            known.get(&wanted[0]),
+            Some(&KnownFile {
+                app: "sonarr",
+                quality: Some("WEBDL-1080p".to_string()),
+                new_name: Some("a AV1.mkv".to_string()),
+            })
+        );
+        let mut renamed = groups[0].rename(&integrations).await;
+        renamed.sort();
+        assert_eq!(
+            renamed,
+            [
+                (wanted[0].clone(), episode("a AV1.mkv")),
+                (wanted[1].clone(), episode("b AV1.mkv")),
+            ]
+        );
+        let asked = asked.lock().map(|asked| asked.clone()).unwrap_or_default();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["seriesId"], 3);
+        let mut ids: Vec<i64> = asked[0]["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [11, 12]);
+        assert!(episode("c HEVC.mkv").exists());
+        std::fs::remove_dir_all(show)?;
         Ok(())
     }
 
