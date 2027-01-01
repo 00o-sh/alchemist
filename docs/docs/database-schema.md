@@ -293,6 +293,7 @@ Tracks resumable segmented encodes so long-running jobs can pick up after restar
 | `segment_index` | INTEGER | Segment order within the job |
 | `start_secs` | REAL | Segment start offset in seconds |
 | `duration_secs` | REAL | Segment duration in seconds |
+| `encode_secs` | REAL | How long the segment took to encode, 0 when unknown |
 | `temp_path` | TEXT | Path to the encoded segment on disk |
 | `status` | TEXT | Segment state (`pending`, `in_progress`, `completed`, `failed`) |
 | `attempt_count` | INTEGER | Retry count for this segment |

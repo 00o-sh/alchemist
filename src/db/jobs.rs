@@ -1406,7 +1406,7 @@ impl Db {
 
     pub async fn list_resume_segments(&self, job_id: i64) -> Result<Vec<JobResumeSegment>> {
         let segments = sqlx::query_as::<_, JobResumeSegment>(
-            "SELECT id, job_id, segment_index, start_secs, duration_secs,
+            "SELECT id, job_id, segment_index, start_secs, duration_secs, encode_secs,
                     temp_path, status, attempt_count, created_at, updated_at
              FROM job_resume_segments
              WHERE job_id = ?
@@ -1433,7 +1433,7 @@ impl Db {
                  status = excluded.status,
                  attempt_count = excluded.attempt_count,
                  updated_at = CURRENT_TIMESTAMP
-             RETURNING id, job_id, segment_index, start_secs, duration_secs,
+             RETURNING id, job_id, segment_index, start_secs, duration_secs, encode_secs,
                        temp_path, status, attempt_count, created_at, updated_at",
         )
         .bind(input.job_id)
@@ -1462,6 +1462,24 @@ impl Db {
         )
         .bind(status)
         .bind(attempt_count)
+        .bind(job_id)
+        .bind(segment_index)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_resume_segment_encode_secs(
+        &self,
+        job_id: i64,
+        segment_index: i64,
+        encode_secs: f64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE job_resume_segments SET encode_secs = ?
+             WHERE job_id = ? AND segment_index = ?",
+        )
+        .bind(encode_secs)
         .bind(job_id)
         .bind(segment_index)
         .execute(&self.pool)

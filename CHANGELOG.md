@@ -100,6 +100,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Encode times after a restart are right.** A film that was resumed got only
+  the time since the restart, which gave speeds like 97,646x and a queue
+  estimate that was too short. All its parts count now, and the estimate leaves
+  out the wrong entries of earlier versions.
 - **Duplicates on the Intelligence page are real.** The list came from the job
   history and also counted files that are long gone. It now shows only files
   that are on disk, and finds two versions of a film in the film's own folder.
