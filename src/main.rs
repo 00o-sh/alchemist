@@ -103,12 +103,11 @@ enum Commands {
 async fn main() -> Result<()> {
     // 0. Ensure CWD is set to executable directory (fixes double-click issues on Windows)
     #[cfg(target_os = "windows")]
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            if let Err(e) = std::env::set_current_dir(exe_dir) {
-                eprintln!("Failed to set working directory: {}", e);
-            }
-        }
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+        && let Err(e) = std::env::set_current_dir(exe_dir)
+    {
+        eprintln!("Failed to set working directory: {}", e);
     }
 
     match run().await {

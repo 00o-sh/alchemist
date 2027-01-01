@@ -42,10 +42,8 @@ fn default_data_dir() -> PathBuf {
     // Windows: %APPDATA%\Alchemist\
     #[cfg(target_os = "windows")]
     {
-        if let Ok(appdata) = env::var("APPDATA") {
-            if !appdata.is_empty() {
-                return PathBuf::from(appdata).join("Alchemist");
-            }
+        if let Some(appdata) = env_value("APPDATA") {
+            return PathBuf::from(appdata).join("Alchemist");
         }
         PathBuf::from(".")
     }
