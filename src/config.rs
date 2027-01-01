@@ -569,6 +569,10 @@ pub struct ArrConnection {
     /// The same root as Alchemist sees it.
     #[serde(default)]
     pub local_root: Option<String>,
+    /// Ask for the converted file to be renamed after its naming scheme, so
+    /// that a name with the codec in it is right again.
+    #[serde(default)]
+    pub rename_files: bool,
 }
 
 // Removed default_quality_profile helper as Default trait on enum handles it now.

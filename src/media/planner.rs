@@ -2206,6 +2206,7 @@ mod tests {
             api_key: "key".to_string(),
             remote_root: None,
             local_root: None,
+            rename_files: false,
         });
         let planner = BasicPlanner::new(std::sync::Arc::new(config), None);
         for (folder, skipped) in [

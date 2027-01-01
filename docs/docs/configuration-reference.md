@@ -162,6 +162,19 @@ the source.
 | `trusted_proxies` | list | `[]` | Reverse proxy IPs (exact addresses, e.g. `"172.18.0.2"`) whose `X-Forwarded-For` / `X-Real-IP` headers are trusted; requests from them are attributed to the client the headers name. Empty: forwarding headers are ignored and the TCP peer is treated as the client. Behind a reverse proxy, list the proxy's IP here: otherwise every client shares the proxy's rate-limit bucket, and the setup page and `/metrics` refuse requests that carry forwarding headers (`403`). A warning naming the proxy's IP is logged once when this happens |
 | `arr_path_translations` | list | `[]` | Optional path prefix mappings for ARR webhook ingestion, each entry `{ from, to }`; longest matching `from` prefix wins |
 
+## `[integrations.radarr]` and `[integrations.sonarr]`
+
+Alchemist asks Radarr and Sonarr for the original language and the runtime of a
+title, and tells them when it has replaced a file.
+
+| Field | Type | Default | Description |
+|------|------|---------|-------------|
+| `url` | string | none | Address as Alchemist reaches it, such as `http://radarr:7878` |
+| `api_key` | string | none | API key, masked when read back |
+| `remote_root` | string | optional | The library folder as Radarr or Sonarr sees it, when that differs |
+| `local_root` | string | optional | The same folder as Alchemist sees it |
+| `rename_files` | bool | `false` | After a conversion, have the new file renamed after the naming scheme there. Without it, a name with the codec in it keeps the old codec |
+
 ## `[mcp]`
 
 | Field | Type | Default | Description |
