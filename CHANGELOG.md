@@ -12,6 +12,14 @@ All notable changes to this project will be documented in this file.
   Transcoding) converts them and keeps their HDR10 picture. Films without one
   (profile 5) are never converted, as their colours would come out wrong.
 
+- **The quick quality test covers the whole film.** It looked at three clips,
+  and a dark or grainy part in between could still sink the finished encode
+  hours later. A setting that passes there is now tried on a clip of every part
+  before the film is encoded.
+- **Films that the GPU stops decoding partway are finished.** Some have a spot
+  where the GPU's decoder gives up every time, which failed the job. That part
+  is now encoded again with the CPU decoding and the GPU encoding.
+
 - **Exclude list.** `[scanner] exclude_paths` (Settings → System) names files
   and folders that Alchemist leaves alone: scans and the watcher ignore them,
   the queue refuses them, and anything already queued is skipped.

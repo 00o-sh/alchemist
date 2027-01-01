@@ -3619,17 +3619,23 @@ impl Pipeline {
             fps: metadata.fps,
             segment_secs: resume_segment_length_secs() as f64,
         };
-        let mut starts = check.starts();
+        let starts = check.starts();
         if starts.is_empty() {
             return Ok(Err("the length is unknown or too short".to_string()));
         }
-        if state.retries == 0 && starts.len() >= 5 {
-            starts = vec![
-                starts[0],
-                starts[starts.len() / 2],
-                starts[starts.len() - 1],
-            ];
-        }
+        // The ends and the middle first: a setting that fails there needs no
+        // further look. One that passes has to pass everywhere else too, as a
+        // dark or grainy part in between can score far lower.
+        let first_look = |index: usize| {
+            state.retries > 0
+                || starts.len() < 5
+                || [0, starts.len() / 2, starts.len() - 1].contains(&index)
+        };
+        let (first, rest): (Vec<_>, Vec<_>) = starts
+            .iter()
+            .copied()
+            .enumerate()
+            .partition(|(index, _)| first_look(*index));
         let hardware_info = self.hardware_state.snapshot().await;
         let mut offset = state.offset;
         let mut last_setting = None;
@@ -3653,50 +3659,61 @@ impl Pipeline {
             };
             let mut scores = Vec::with_capacity(starts.len());
             let mut clips = Vec::with_capacity(starts.len());
-            for start in &starts {
-                if self.should_stop_job(job.id).await? {
-                    return Err(crate::error::AlchemistError::Cancelled);
+            let (mut average, mut lowest) = (0.0, 0.0);
+            for look in [&first, &rest] {
+                if look.is_empty() {
+                    continue;
                 }
-                let _ = tokio::fs::remove_file(sample).await;
-                let encoded = self
-                    .orchestrator
-                    .transcode_media(crate::orchestrator::TranscodeRequest {
-                        job_id: Some(job.id),
-                        input,
-                        output: sample,
-                        hw_info: hardware_info.as_ref(),
-                        dry_run: false,
-                        metadata,
-                        plan: &clip_plan,
-                        observer: None,
-                        clip_start_seconds: Some(*start),
-                        clip_duration_seconds: Some(crate::media::picture_check::TEST_CLIP_SECS),
-                    })
-                    .await;
-                match encoded {
-                    Ok(()) => {}
-                    Err(err @ crate::error::AlchemistError::Cancelled) => return Err(err),
-                    Err(err) => return Ok(Err(format!("a test clip did not encode: {err}"))),
+                for (_, start) in look {
+                    if self.should_stop_job(job.id).await? {
+                        return Err(crate::error::AlchemistError::Cancelled);
+                    }
+                    let _ = tokio::fs::remove_file(sample).await;
+                    let encoded = self
+                        .orchestrator
+                        .transcode_media(crate::orchestrator::TranscodeRequest {
+                            job_id: Some(job.id),
+                            input,
+                            output: sample,
+                            hw_info: hardware_info.as_ref(),
+                            dry_run: false,
+                            metadata,
+                            plan: &clip_plan,
+                            observer: None,
+                            clip_start_seconds: Some(*start),
+                            clip_duration_seconds: Some(
+                                crate::media::picture_check::TEST_CLIP_SECS,
+                            ),
+                        })
+                        .await;
+                    match encoded {
+                        Ok(()) => {}
+                        Err(err @ crate::error::AlchemistError::Cancelled) => return Err(err),
+                        Err(err) => return Ok(Err(format!("a test clip did not encode: {err}"))),
+                    }
+                    clips.push((
+                        crate::media::picture_check::TEST_CLIP_SECS
+                            .min((metadata.picture_secs() - start).max(0.0)),
+                        tokio::fs::metadata(sample).await?.len(),
+                    ));
+                    match check.score_test_clip(*start).await {
+                        Ok(score) => scores.push(score),
+                        Err(problem) => return Ok(Err(problem)),
+                    }
                 }
-                clips.push((
-                    crate::media::picture_check::TEST_CLIP_SECS
-                        .min((metadata.picture_secs() - start).max(0.0)),
-                    tokio::fs::metadata(sample).await?.len(),
-                ));
-                match check.score_test_clip(*start).await {
-                    Ok(score) => scores.push(score),
-                    Err(problem) => return Ok(Err(problem)),
+                average = scores.iter().sum::<f64>() / scores.len() as f64;
+                lowest = scores.iter().copied().fold(f64::INFINITY, f64::min);
+                let message = format!(
+                    "Quality test at {}: VMAF {average:.1} on average, {lowest:.1} at the lowest, over {} clip(s).",
+                    crate::media::plan_preview::format_rate_control(&setting),
+                    scores.len()
+                );
+                tracing::info!(job_id = job.id, "{message}");
+                self.record_job_log(job.id, "info", &message).await;
+                if average < min_average || lowest < min_clip {
+                    break;
                 }
             }
-            let average = scores.iter().sum::<f64>() / scores.len() as f64;
-            let lowest = scores.iter().copied().fold(f64::INFINITY, f64::min);
-            let message = format!(
-                "Quality test at {}: VMAF {average:.1} on average, {lowest:.1} at the lowest, over {} clip(s).",
-                crate::media::plan_preview::format_rate_control(&setting),
-                scores.len()
-            );
-            tracing::info!(job_id = job.id, "{message}");
-            self.record_job_log(job.id, "info", &message).await;
             if average >= min_average && lowest >= min_clip {
                 let threshold = config.transcode.size_reduction_threshold;
                 if let Some(projected) = oversize_on_clips(
@@ -6619,6 +6636,61 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "left behind: {left:?}");
         drop(pipeline);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_setting_passes_only_when_every_part_of_the_film_does() -> anyhow::Result<()> {
+        if !ffmpeg_ready() || !crate::media::picture_check::can_score().await {
+            eprintln!("skipped: no FFmpeg with libvmaf");
+            return Ok(());
+        }
+        let root = std::env::temp_dir().join(format!("alchemist_parts_{}", rand::random::<u64>()));
+        let (db, pipeline, job) = quality_retry_fixture(&root, 8).await?;
+        // Five clips, at about 18, 54, 90, 126 and 162 s. The first look takes
+        // the easy ones at the ends and in the middle; the others are noisy.
+        let film = root.join("parts.mkv");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=320x180:rate=24:duration=180")
+            .args(["-vf"])
+            .arg("noise=alls=70:allf=t:enable='between(t,45,65)+between(t,115,138)'")
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "4"])
+            .arg(&film)
+            .status()?;
+        assert!(status.success());
+        let job = Job {
+            input_path: film.to_string_lossy().into_owned(),
+            ..job
+        };
+        let analysis = FfmpegAnalyzer.analyze(&film).await?;
+        let state = db.quality_state(job.id).await?;
+        let mut config = pipeline.config.read().await.clone();
+        config.transcode.size_reduction_threshold = -100.0;
+        config.quality.min_vmaf_score = 90.0;
+        let found = pipeline
+            .test_quality(&job, &cpu_h264_plan(36), &analysis.metadata, &config, state)
+            .await?
+            .map_err(|problem| anyhow::anyhow!(problem))?;
+        let logs: Vec<String> = db
+            .get_logs_for_job(job.id, 50)
+            .await?
+            .into_iter()
+            .map(|log| log.message)
+            .collect();
+        assert!(
+            logs.iter().any(|log| log.contains("over 3 clip(s)")),
+            "the easy parts pass first: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|log| log.contains("over 5 clip(s)")),
+            "then all of them count: {logs:?}"
+        );
+        assert!(
+            !matches!(found, QualityTest::Offset(0)),
+            "the noisy parts need a better setting: {logs:?}"
+        );
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }

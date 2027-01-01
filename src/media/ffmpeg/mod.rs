@@ -186,6 +186,7 @@ pub struct FFmpegCommandBuilder<'a> {
     hw_info: Option<&'a HardwareInfo>,
     clip_start_seconds: Option<f64>,
     clip_duration_seconds: Option<f64>,
+    software_decoding: bool,
 }
 
 /// Seconds of pre-roll decoded between the input seek and the clip start.
@@ -218,12 +219,42 @@ impl<'a> FFmpegCommandBuilder<'a> {
             hw_info: None,
             clip_start_seconds: None,
             clip_duration_seconds: None,
+            software_decoding: false,
         }
     }
 
     pub fn with_hardware(mut self, hw_info: Option<&'a HardwareInfo>) -> Self {
         self.hw_info = hw_info;
         self
+    }
+
+    /// Leaves decoding to the CPU, also where the GPU could do it.
+    pub fn with_software_decoding(mut self, software: bool) -> Self {
+        self.software_decoding = software;
+        self
+    }
+
+    /// Whether the command asks the GPU to decode the source.
+    pub fn decodes_on_gpu(&self) -> bool {
+        self.gpu_decoder().is_some()
+    }
+
+    /// The device to decode on, when the only filters are the VAAPI upload
+    /// chain. A CPU filter (tonemap, subtitle burn, scale) needs software
+    /// frames. Codecs the GPU cannot decode fall back to software decoding
+    /// inside FFmpeg, and the "|vaapi" format step uploads those frames.
+    fn gpu_decoder(&self) -> Option<&'a str> {
+        let upload_only = self
+            .plan
+            .filters
+            .iter()
+            .all(|step| matches!(step, FilterStep::Format { .. } | FilterStep::HwUpload));
+        (!self.software_decoding
+            && self.plan.backend == Some(crate::media::pipeline::EncoderBackend::Vaapi)
+            && !self.plan.copy_video
+            && upload_only)
+            .then(|| self.hw_info.and_then(|hw| hw.device_path.as_deref()))
+            .flatten()
     }
 
     pub fn with_clip(
@@ -297,19 +328,7 @@ impl<'a> FFmpegCommandBuilder<'a> {
         // file up to the start point (quadratic over resume segments); input
         // seeking alone starts stream-copied audio at that earlier keyframe,
         // which duplicates audio and freezes video at every segment join.
-        // Decode on the GPU when the only filters are the VAAPI upload chain.
-        // A CPU filter (tonemap, subtitle burn, scale) needs software frames.
-        // Codecs the GPU cannot decode fall back to software decoding inside
-        // FFmpeg, and the "|vaapi" format step uploads those frames.
-        if self.plan.backend == Some(crate::media::pipeline::EncoderBackend::Vaapi)
-            && !self.plan.copy_video
-            && self
-                .plan
-                .filters
-                .iter()
-                .all(|step| matches!(step, FilterStep::Format { .. } | FilterStep::HwUpload))
-            && let Some(device) = self.hw_info.and_then(|hw| hw.device_path.as_deref())
-        {
+        if let Some(device) = self.gpu_decoder() {
             args.extend([
                 "-hwaccel".to_string(),
                 "vaapi".to_string(),
@@ -1717,6 +1736,31 @@ mod tests {
             hwaccel.is_some() && hwaccel < input,
             "GPU decode before -i: {args:?}"
         );
+        assert!(
+            args.iter()
+                .any(|arg| arg.contains("format=p010|vaapi,hwupload"))
+        );
+
+        // After the GPU decoder gave up, the CPU decodes and uploads the frames.
+        let builder = || {
+            FFmpegCommandBuilder::new(
+                Path::new("/tmp/in.mkv"),
+                Path::new("/tmp/out.mkv"),
+                &metadata,
+                &plan,
+            )
+            .with_hardware(Some(&info))
+        };
+        assert!(builder().decodes_on_gpu());
+        let on_cpu = builder().with_software_decoding(true);
+        assert!(!on_cpu.decodes_on_gpu());
+        let args = on_cpu
+            .build_args()
+            .unwrap_or_else(|err| panic!("failed to build args: {err}"));
+        assert!(!args.iter().any(|arg| arg == "-hwaccel"), "{args:?}");
+        for needed in ["-vaapi_device", "av1_vaapi"] {
+            assert!(args.iter().any(|arg| arg == needed), "{needed}: {args:?}");
+        }
         assert!(
             args.iter()
                 .any(|arg| arg.contains("format=p010|vaapi,hwupload"))

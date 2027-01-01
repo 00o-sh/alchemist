@@ -234,15 +234,17 @@ impl Transcoder {
             })?;
         }
 
-        let cmd = FFmpegCommandBuilder::new(
-            request.input,
-            request.output,
-            request.metadata,
-            request.plan,
-        )
-        .with_hardware(request.hw_info)
-        .with_clip(request.clip_start_seconds, request.clip_duration_seconds)
-        .build()?;
+        let command = |software_decoding| {
+            FFmpegCommandBuilder::new(
+                request.input,
+                request.output,
+                request.metadata,
+                request.plan,
+            )
+            .with_hardware(request.hw_info)
+            .with_clip(request.clip_start_seconds, request.clip_duration_seconds)
+            .with_software_decoding(software_decoding)
+        };
 
         info!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
         info!("Starting transcode:");
@@ -252,8 +254,24 @@ impl Transcoder {
         info!("  Duration: {:.2}s", request.metadata.duration_secs);
         info!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
+        let result = self
+            .run_ffmpeg_command(
+                command(false).build()?,
+                request.job_id,
+                request.observer.clone(),
+                Some(request.metadata.duration_secs),
+            )
+            .await;
+        if !(command(false).decodes_on_gpu() && lost_the_gpu_decoder(&result)) {
+            return result;
+        }
+        // Some films have a spot that the GPU's decoder refuses every time.
+        warn!(
+            "The GPU stopped decoding {:?} partway; encoding this part again with the CPU decoding.",
+            request.input
+        );
         self.run_ffmpeg_command(
-            cmd,
+            command(true).build()?,
             request.job_id,
             request.observer,
             Some(request.metadata.duration_secs),
@@ -551,6 +569,13 @@ impl Transcoder {
     }
 }
 
+/// FFmpeg switches to software decoding when the GPU's decoder gives up, and
+/// then fails because the filters were set up for frames on the GPU.
+fn lost_the_gpu_decoder(result: &Result<()>) -> bool {
+    matches!(result, Err(AlchemistError::FFmpeg(detail))
+        if detail.contains("because hwaccel changed"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,6 +587,21 @@ mod tests {
             total_size: size,
             time_seconds: secs,
             ..FFmpegProgress::default()
+        }
+    }
+
+    #[test]
+    fn a_lost_gpu_decoder_is_told_from_other_failures() {
+        let failed = |detail: &str| Err(AlchemistError::FFmpeg(detail.to_string()));
+        assert!(lost_the_gpu_decoder(&failed(
+            "FFmpeg failed (exit status: 218). Last output:\n[vf#0:0 @ 0x5] Reconfiguring filter graph because hwaccel changed\nError reinitializing filters!"
+        )));
+        for other in [
+            Ok(()),
+            failed("FFmpeg failed (exit status: 1). Last output:\nx"),
+            Err(AlchemistError::Cancelled),
+        ] {
+            assert!(!lost_the_gpu_decoder(&other), "{other:?}");
         }
     }
 
