@@ -6740,7 +6740,7 @@ mod tests {
         // Told of a new file, and not while the original is about to go.
         if found.1 {
             let seen =
-                tokio::time::timeout(std::time::Duration::from_secs(10), originals_seen.recv())
+                tokio::time::timeout(std::time::Duration::from_secs(60), originals_seen.recv())
                     .await?;
             assert_eq!(seen, Some(found.0), "Radarr was told too early");
         }

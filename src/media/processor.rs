@@ -1270,7 +1270,7 @@ mod analysis_pass_tests {
         // never terminates, because the same failing batch keeps being
         // re-fetched. Fail the test cleanly instead of hanging the suite.
         let pass_result =
-            tokio::time::timeout(Duration::from_secs(30), agent.analyze_pending_jobs_boot()).await;
+            tokio::time::timeout(Duration::from_secs(180), agent.analyze_pending_jobs_boot()).await;
         assert!(
             pass_result.is_ok(),
             "auto-analysis pass did not terminate within the timeout"

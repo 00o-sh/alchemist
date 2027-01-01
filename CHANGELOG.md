@@ -114,6 +114,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Every pull request is tested on Windows too before it can be merged. A Mac
+  run does the same there and builds the Mac app, without holding up a merge.
 - **Each build of the fork has its own number**, such as `1.0.0-3f2a9bc`: the
   version and the commit it was built from. About, `/api/health` and
   `alchemist --version` show it, and the image has a tag with the same name.

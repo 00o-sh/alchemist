@@ -107,20 +107,11 @@ jobs:
           path: target/debug/
           retention-days: 3
 
-  # Every feature has to work on Windows and macOS too, and the servers that
-  # run this fork are all Linux, so nobody would notice.
-  rust-test-desktop:
-    name: rust-test (${{ matrix.name }})
-    runs-on: ${{ matrix.runner }}
+  # Every feature has to work on Windows too, and the servers that run this
+  # fork are all Linux, so nobody would notice. macOS is in macos.yml.
+  rust-test-windows:
+    runs-on: windows-latest
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: windows
-            runner: windows-latest
-          - name: macos
-            runner: macos-latest
     env:
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
@@ -140,19 +131,12 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
       - name: Install FFmpeg
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "$RUNNER_OS" = Windows ]; then
-            choco install ffmpeg --yes --no-progress
-          else
-            brew install ffmpeg
-          fi
+        run: choco install ffmpeg --yes --no-progress
 
       - name: Restore Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: rust-${{ matrix.name }}
+          prefix-key: rust-windows
 
       - name: Lint
         run: cargo clippy --locked --all-targets --all-features -- -D warnings -D clippy::unwrap_used -D clippy::expect_used
@@ -160,25 +144,6 @@ jobs:
       - name: Run tests
         if: ${{ !cancelled() }}
         run: cargo test --locked --all-targets --no-fail-fast -- --test-threads=4
-
-  mac-app:
-    if: github.event_name != 'push'
-    runs-on: macos-26
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: native/mac
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 1
-
-      - name: Build
-        run: swift build
-
-      - name: Checks
-        run: swift run AlchemistMacChecks
 
   frontend-check:
     if: github.event_name != 'push'
@@ -323,7 +288,7 @@ jobs:
   passed:
     name: ci / passed
     if: always() && github.event_name != 'push'
-    needs: [rust-check, rust-test, rust-test-desktop, mac-app, frontend-check, e2e-reliability]
+    needs: [rust-check, rust-test, rust-test-windows, frontend-check, e2e-reliability]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
