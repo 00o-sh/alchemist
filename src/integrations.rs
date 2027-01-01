@@ -94,7 +94,11 @@ fn to_local(connection: &ArrConnection, remote: &str) -> PathBuf {
     if let (Some(remote_root), Some(local_root)) = (&connection.remote_root, &connection.local_root)
     {
         let remote_root = remote_root.trim_end_matches('/');
-        if let Some(rest) = remote.strip_prefix(remote_root) {
+        // "/tv" must not match "/tv-4k".
+        if let Some(rest) = remote
+            .strip_prefix(remote_root)
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        {
             return PathBuf::from(format!("{}{}", local_root.trim_end_matches('/'), rest));
         }
     }
@@ -720,6 +724,21 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&film)?;
         std::fs::write(film.join("old HEVC.mkv"), "film")?;
         Ok(film)
+    }
+
+    #[test]
+    fn a_remote_root_only_matches_whole_folders() {
+        let connection = ArrConnection {
+            url: "http://sonarr:8989".to_string(),
+            api_key: "key".to_string(),
+            remote_root: Some("/tv/".to_string()),
+            local_root: Some("/media/shows".to_string()),
+            rename_files: false,
+        };
+        let local = |remote: &str| to_local(&connection, remote);
+        assert_eq!(local("/tv/Friends"), Path::new("/media/shows/Friends"));
+        assert_eq!(local("/tv"), Path::new("/media/shows"));
+        assert_eq!(local("/tv-4k/Friends"), Path::new("/tv-4k/Friends"));
     }
 
     #[tokio::test]

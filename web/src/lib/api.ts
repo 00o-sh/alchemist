@@ -146,6 +146,10 @@ export async function apiFetch(url: string, options: ApiFetchOptions = {}): Prom
         headers.set("Content-Type", "application/json");
     }
 
+    // Tells the server that this is our own page: a browser does not let
+    // another site send it along.
+    headers.set("X-Alchemist-Request", "1");
+
     const controller = new AbortController();
     // 30s default covers hardware detection and large scans; callers that stream
     // big bodies (uploads) pass `timeoutMs: null` to opt out.

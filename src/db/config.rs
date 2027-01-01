@@ -211,7 +211,7 @@ impl Db {
         &self,
         watch_dirs: &[crate::config::WatchDirConfig],
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         Self::replace_watch_dirs_in_tx(&mut tx, &self.watch_dir_flags, watch_dirs).await?;
         tx.commit().await?;
         Ok(())
@@ -625,7 +625,7 @@ impl Db {
         &self,
         targets: &[crate::config::NotificationTargetConfig],
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         Self::replace_notification_targets_in_tx(&mut tx, &self.notification_target_flags, targets)
             .await?;
         tx.commit().await?;
@@ -770,7 +770,7 @@ impl Db {
         &self,
         windows: &[crate::config::ScheduleWindowConfig],
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         Self::replace_schedule_windows_in_tx(&mut tx, windows).await?;
         tx.commit().await?;
         Ok(())
@@ -848,7 +848,7 @@ impl Db {
         &self,
         settings: &crate::config::FileSettingsConfig,
     ) -> Result<FileSettings> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let row = Self::replace_file_settings_projection_in_tx(&mut tx, settings).await?;
         tx.commit().await?;
         Ok(row)
@@ -885,7 +885,7 @@ impl Db {
     pub async fn replace_config_projection(&self, config: &crate::config::Config) -> Result<()> {
         // It reads before it writes, and SQLite refuses such a transaction at
         // once when another writer got in between. So it takes its turn first.
-        let mut tx = super::retry_while_busy(|| self.pool.begin_with("BEGIN IMMEDIATE")).await?;
+        let mut tx = self.begin_write().await?;
         Self::replace_watch_dirs_in_tx(
             &mut tx,
             &self.watch_dir_flags,

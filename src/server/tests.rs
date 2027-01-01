@@ -6004,6 +6004,46 @@ async fn mcp_write_tools_act_on_the_running_engine_for_full_access_tokens()
 }
 
 #[tokio::test]
+async fn another_site_cannot_use_the_session_cookie()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let (state, app, config_path, db_path) = build_test_app(false, 8, |_| {}).await?;
+    let token = create_session(state.db.as_ref()).await?;
+    for (origin, header, allowed) in [
+        // Another app on the same machine.
+        (Some("http://tower:8080"), None, false),
+        (Some("null"), None, false),
+        (Some("http://tower:3000"), None, true),
+        // Not a browser.
+        (None, None, true),
+        // Our page behind a proxy that changes the host.
+        (
+            Some("https://media.example"),
+            Some("x-alchemist-request"),
+            true,
+        ),
+    ] {
+        let mut request = auth_request(Method::POST, "/api/engine/pause", &token, Body::empty());
+        let headers = request.headers_mut();
+        headers.insert(header::HOST, "tower:3000".parse()?);
+        if let Some(origin) = origin {
+            headers.insert(header::ORIGIN, origin.parse()?);
+        }
+        if let Some(header) = header {
+            headers.insert(header, "1".parse()?);
+        }
+        let status = app.clone().oneshot(request).await?.status();
+        let expected = if allowed {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(status, expected, "{origin:?} {header:?}");
+    }
+    cleanup_paths(&[config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_restored_original_is_not_converted_again()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (state, app, config_path, db_path) = build_test_app(false, 8, |_| {}).await?;

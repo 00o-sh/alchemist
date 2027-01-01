@@ -123,23 +123,25 @@ impl Db {
 
     /// Record a single encode attempt outcome
     pub async fn insert_encode_attempt(&self, input: EncodeAttemptInput) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO encode_attempts
+        super::retry_while_busy(|| {
+            sqlx::query(
+                "INSERT INTO encode_attempts
              (job_id, attempt_number, started_at, finished_at, outcome,
               failure_code, failure_summary, input_size_bytes, output_size_bytes,
               encode_time_seconds)
              VALUES (?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(input.job_id)
-        .bind(input.attempt_number)
-        .bind(input.started_at)
-        .bind(input.outcome)
-        .bind(input.failure_code)
-        .bind(input.failure_summary)
-        .bind(input.input_size_bytes)
-        .bind(input.output_size_bytes)
-        .bind(input.encode_time_seconds)
-        .execute(&self.pool)
+            )
+            .bind(input.job_id)
+            .bind(input.attempt_number)
+            .bind(&input.started_at)
+            .bind(&input.outcome)
+            .bind(&input.failure_code)
+            .bind(&input.failure_summary)
+            .bind(input.input_size_bytes)
+            .bind(input.output_size_bytes)
+            .bind(input.encode_time_seconds)
+            .execute(&self.pool)
+        })
         .await?;
         Ok(())
     }

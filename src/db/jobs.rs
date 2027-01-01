@@ -205,7 +205,7 @@ impl Db {
             return Ok(0);
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let mut changed: u64 = 0;
         for job in jobs {
             if let Some(reason) = job.skip_reason.as_deref() {
@@ -402,13 +402,15 @@ impl Db {
         );
 
         let result = if guard_archived {
-            sqlx::query(
-                "UPDATE jobs SET status = ?, updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ? AND archived = 0",
-            )
-            .bind(status)
-            .bind(id)
-            .execute(&self.pool)
+            super::retry_while_busy(|| {
+                sqlx::query(
+                    "UPDATE jobs SET status = ?, updated_at = CURRENT_TIMESTAMP
+                     WHERE id = ? AND archived = 0",
+                )
+                .bind(status)
+                .bind(id)
+                .execute(&self.pool)
+            })
             .await?
         } else {
             super::retry_while_busy(|| {
@@ -1013,7 +1015,7 @@ impl Db {
             return Ok(0);
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let mut affected = 0_u64;
         for chunk in ids.chunks(ID_CHUNK) {
             // Clear the stale failure explanation as part of the restart. Without
@@ -1055,7 +1057,7 @@ impl Db {
             return Ok(0);
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let mut affected = 0_u64;
 
         for chunk in ids.chunks(ID_CHUNK) {
@@ -1105,7 +1107,7 @@ impl Db {
     }
 
     pub async fn reanalyze_jobs_under_path(&self, root_path: &str) -> Result<u64> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
 
         sqlx::query("CREATE TEMPORARY TABLE jobs_to_reanalyze (id INTEGER PRIMARY KEY)")
             .execute(&mut *tx)
@@ -1402,8 +1404,9 @@ impl Db {
         &self,
         input: &UpsertJobResumeSessionInput,
     ) -> Result<JobResumeSession> {
-        let session = sqlx::query_as::<_, JobResumeSession>(
-            "INSERT INTO job_resume_sessions
+        let session = super::retry_while_busy(|| {
+            sqlx::query_as::<_, JobResumeSession>(
+                "INSERT INTO job_resume_sessions
                 (job_id, strategy, plan_hash, mtime_hash, temp_dir,
                  concat_manifest_path, segment_length_secs, status)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1418,16 +1421,17 @@ impl Db {
                  updated_at = CURRENT_TIMESTAMP
              RETURNING id, job_id, strategy, plan_hash, mtime_hash, temp_dir,
                        concat_manifest_path, segment_length_secs, status, created_at, updated_at",
-        )
-        .bind(input.job_id)
-        .bind(&input.strategy)
-        .bind(&input.plan_hash)
-        .bind(&input.mtime_hash)
-        .bind(&input.temp_dir)
-        .bind(&input.concat_manifest_path)
-        .bind(input.segment_length_secs)
-        .bind(&input.status)
-        .fetch_one(&self.pool)
+            )
+            .bind(input.job_id)
+            .bind(&input.strategy)
+            .bind(&input.plan_hash)
+            .bind(&input.mtime_hash)
+            .bind(&input.temp_dir)
+            .bind(&input.concat_manifest_path)
+            .bind(input.segment_length_secs)
+            .bind(&input.status)
+            .fetch_one(&self.pool)
+        })
         .await?;
         Ok(session)
     }
@@ -1437,7 +1441,7 @@ impl Db {
     /// them behind; a later session for the same job then picked them up and
     /// joined segments that no longer existed.
     pub async fn delete_resume_session(&self, job_id: i64) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query("DELETE FROM job_resume_segments WHERE job_id = ?")
             .bind(job_id)
             .execute(&mut *tx)
@@ -1468,8 +1472,9 @@ impl Db {
         &self,
         input: &UpsertJobResumeSegmentInput,
     ) -> Result<JobResumeSegment> {
-        let segment = sqlx::query_as::<_, JobResumeSegment>(
-            "INSERT INTO job_resume_segments
+        let segment = super::retry_while_busy(|| {
+            sqlx::query_as::<_, JobResumeSegment>(
+                "INSERT INTO job_resume_segments
                 (job_id, segment_index, start_secs, duration_secs, temp_path, status, attempt_count)
              VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(job_id, segment_index) DO UPDATE SET
@@ -1481,15 +1486,16 @@ impl Db {
                  updated_at = CURRENT_TIMESTAMP
              RETURNING id, job_id, segment_index, start_secs, duration_secs, encode_secs,
                        temp_path, status, attempt_count, created_at, updated_at",
-        )
-        .bind(input.job_id)
-        .bind(input.segment_index)
-        .bind(input.start_secs)
-        .bind(input.duration_secs)
-        .bind(&input.temp_path)
-        .bind(&input.status)
-        .bind(input.attempt_count)
-        .fetch_one(&self.pool)
+            )
+            .bind(input.job_id)
+            .bind(input.segment_index)
+            .bind(input.start_secs)
+            .bind(input.duration_secs)
+            .bind(&input.temp_path)
+            .bind(&input.status)
+            .bind(input.attempt_count)
+            .fetch_one(&self.pool)
+        })
         .await?;
         Ok(segment)
     }
@@ -1501,16 +1507,18 @@ impl Db {
         status: &str,
         attempt_count: i32,
     ) -> Result<()> {
-        sqlx::query(
-            "UPDATE job_resume_segments
+        super::retry_while_busy(|| {
+            sqlx::query(
+                "UPDATE job_resume_segments
              SET status = ?, attempt_count = ?, updated_at = CURRENT_TIMESTAMP
              WHERE job_id = ? AND segment_index = ?",
-        )
-        .bind(status)
-        .bind(attempt_count)
-        .bind(job_id)
-        .bind(segment_index)
-        .execute(&self.pool)
+            )
+            .bind(status)
+            .bind(attempt_count)
+            .bind(job_id)
+            .bind(segment_index)
+            .execute(&self.pool)
+        })
         .await?;
         Ok(())
     }
@@ -1521,14 +1529,16 @@ impl Db {
         segment_index: i64,
         encode_secs: f64,
     ) -> Result<()> {
-        sqlx::query(
-            "UPDATE job_resume_segments SET encode_secs = ?
+        super::retry_while_busy(|| {
+            sqlx::query(
+                "UPDATE job_resume_segments SET encode_secs = ?
              WHERE job_id = ? AND segment_index = ?",
-        )
-        .bind(encode_secs)
-        .bind(job_id)
-        .bind(segment_index)
-        .execute(&self.pool)
+            )
+            .bind(encode_secs)
+            .bind(job_id)
+            .bind(segment_index)
+            .execute(&self.pool)
+        })
         .await?;
         Ok(())
     }
@@ -1738,11 +1748,15 @@ impl Db {
 
     /// Notes that the file a job wrote has moved.
     pub async fn set_job_output_path(&self, id: i64, path: &Path) -> Result<()> {
-        sqlx::query("UPDATE jobs SET output_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        super::retry_while_busy(|| {
+            sqlx::query(
+                "UPDATE jobs SET output_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            )
             .bind(path.to_string_lossy().as_ref())
             .bind(id)
             .execute(&self.pool)
-            .await?;
+        })
+        .await?;
         Ok(())
     }
 
@@ -1776,8 +1790,7 @@ impl Db {
             }
         }
         if !changed.is_empty() {
-            let mut tx =
-                super::retry_while_busy(|| self.pool.begin_with("BEGIN IMMEDIATE")).await?;
+            let mut tx = self.begin_write().await?;
             for (id, played) in changed {
                 sqlx::query("UPDATE jobs SET recently_played = ? WHERE id = ?")
                     .bind(played)
@@ -2524,6 +2537,42 @@ mod tests {
         // Allowed again.
         let claimed = db.claim_next_job_with_mode(mode, QueueOrder::Added).await?;
         assert_eq!(claimed.map(|job| job.id), Some(ids[0]));
+
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_finished_segment_is_noted_after_a_long_lock() -> anyhow::Result<()> {
+        let db_path =
+            std::env::temp_dir().join(format!("alchemist_segment_{}.db", rand::random::<u64>()));
+        let db = Db::new(db_path.to_string_lossy().as_ref()).await?;
+        db.enqueue_job(
+            Path::new("a.mkv"),
+            Path::new("b.mkv"),
+            SystemTime::UNIX_EPOCH,
+        )
+        .await?;
+        db.upsert_resume_segment(&UpsertJobResumeSegmentInput {
+            job_id: 1,
+            segment_index: 0,
+            start_secs: 0.0,
+            duration_secs: 60.0,
+            temp_path: "segment".to_string(),
+            status: "encoding".to_string(),
+            attempt_count: 1,
+        })
+        .await?;
+        // Held for longer than busy_timeout (5 s).
+        let writer = db.begin_write().await?;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
+            writer.commit().await
+        });
+        db.set_resume_segment_status(1, 0, "completed", 1).await?;
+        release.await??;
+        assert_eq!(db.completed_resume_duration_secs(1).await?, 60.0);
 
         drop(db);
         let _ = std::fs::remove_file(db_path);

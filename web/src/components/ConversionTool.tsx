@@ -177,6 +177,7 @@ function uploadConversionFile(
         const xhr = new XMLHttpRequest();
         xhr.open("POST", "/api/conversion/uploads");
         xhr.withCredentials = true;
+        xhr.setRequestHeader("X-Alchemist-Request", "1");
         xhr.upload.onprogress = (event) => {
             if (event.lengthComputable) {
                 onProgress(Math.round((event.loaded / event.total) * 100));

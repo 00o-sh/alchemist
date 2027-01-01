@@ -116,6 +116,15 @@ where
 }
 
 impl Db {
+    /// Starts a transaction that writes. A plain `begin()` only asks for the
+    /// write lock at its first write, and fails at once, without waiting, if
+    /// something else was written after its first read.
+    pub(crate) async fn begin_write(
+        &self,
+    ) -> std::result::Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
+        retry_while_busy(|| self.pool.begin_with("BEGIN IMMEDIATE")).await
+    }
+
     pub async fn new(db_path: &str) -> Result<Self> {
         let start = std::time::Instant::now();
         let options = SqliteConnectOptions::new()

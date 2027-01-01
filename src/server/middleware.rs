@@ -317,6 +317,13 @@ pub(crate) async fn auth_middleware(
         if let Some(t) = token {
             match state.db.get_session(&t).await {
                 Ok(Some(_session)) => {
+                    if via_cookie && may_be_forged(&method, req.headers()) {
+                        return api_error_response(
+                            StatusCode::FORBIDDEN,
+                            "CROSS_SITE_REQUEST",
+                            "Requests from another site's page are refused",
+                        );
+                    }
                     req.extensions_mut().insert(AuthPrincipal {
                         kind: PrincipalKind::Session,
                         via_cookie,
@@ -395,6 +402,45 @@ pub(crate) async fn auth_middleware(
     // Allow everything else. The frontend app (Layout.astro) handles client-side redirects
     // if the user isn't authenticated, and the backend API protects the actual data.
     next.run(req).await
+}
+
+/// A request without `Origin` (any non-browser client) passes. With one, its
+/// host must be the `Host` the request was sent to.
+pub(crate) fn origin_is_same_host(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let Some((_, origin_host)) = origin.split_once("://") else {
+        return false;
+    };
+    let origin_host = origin_host.trim_end_matches('/');
+    headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .is_some_and(|host| host.eq_ignore_ascii_case(origin_host))
+}
+
+/// Whether a page of another site may have sent this request with the session
+/// cookie of the person looking at it. The cookie is `SameSite=Lax`, but
+/// another app on the same machine, on another port, counts as the same site.
+///
+/// A browser asks first before it sends JSON or a header of our own to another
+/// origin, and that is never allowed here, so a request with either is ours.
+/// That also holds behind a proxy that changes `Host`.
+fn may_be_forged(method: &Method, headers: &HeaderMap) -> bool {
+    let only_reads = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    !only_reads
+        && !is_json
+        && !headers.contains_key("x-alchemist-request")
+        && !origin_is_same_host(headers)
 }
 
 fn normalize_api_path(path: &str) -> String {
