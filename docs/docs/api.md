@@ -389,6 +389,15 @@ still there are left out.
 Set the quality Radarr or Sonarr has for converted files.
 Body: `{"job_ids": [1], "quality": "Remux-2160p"}`.
 
+### `GET /api/v1/tautulli/history`
+What was watched on Plex, newest first, from Tautulli.
+Query: `days` (30), `search`, `limit` (50).
+
+### `GET /api/v1/tautulli/playback`
+Whether AV1 files played as they are or were converted by
+Plex, by device. Query: `days` (30). Without Tautulli it
+answers `{"connected": false}`.
+
 ### `GET /api/v1/library/health`
 Current Library Doctor summary.
 

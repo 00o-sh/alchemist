@@ -116,3 +116,39 @@ test("intelligence actions queue remux opportunities and review duplicate jobs",
   await expect(page.getByText("Encode Results")).toBeVisible();
   await expect(page.getByRole("dialog").getByText("/media/duplicates/movie-copy-1.mkv")).toBeVisible();
 });
+
+test("the intelligence page shows how AV1 files play", async ({ page }) => {
+  await page.route("**/api/library/intelligence", async (route) => {
+    await fulfillJson(route, 200, {
+      duplicate_groups: [],
+      total_duplicates: 0,
+      recommendation_counts: {
+        duplicates: 0,
+        remux_only_candidate: 0,
+        wasteful_audio_layout: 0,
+        commentary_cleanup_candidate: 0,
+      },
+      recommendations: [],
+    });
+  });
+  await page.route("**/api/tautulli/playback", async (route) => {
+    await fulfillJson(route, 200, {
+      connected: true,
+      days: 30,
+      plays: 40,
+      devices: [
+        { player: "Living Room", platform: "tvOS", direct: 12, transcoded: 0 },
+        { player: "Phone", platform: "iOS", direct: 3, transcoded: 1 },
+      ],
+      transcodes: [
+        { title: "Inception", player: "Phone", started: 1767225600, quality_profile: "4 Mbps 720p" },
+      ],
+    });
+  });
+
+  await page.goto("/intelligence");
+
+  await expect(page.getByRole("heading", { name: "How AV1 files play" })).toBeVisible();
+  await expect(page.getByRole("row", { name: /Living Room/ })).toContainText("12");
+  await expect(page.getByText("Inception on Phone: the player asked for 4 Mbps 720p")).toBeVisible();
+});

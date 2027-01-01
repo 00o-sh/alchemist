@@ -6044,6 +6044,42 @@ async fn a_restored_original_is_not_converted_again()
 }
 
 #[tokio::test]
+async fn watch_history_comes_from_tautulli() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    let (state, app, config_path, db_path) = build_test_app(false, 8, |_| {}).await?;
+    let token = create_session(state.db.as_ref()).await?;
+    let get = async |path: &str| -> std::result::Result<_, Box<dyn std::error::Error>> {
+        let response = app
+            .clone()
+            .oneshot(auth_request(Method::GET, path, &token, Body::empty()))
+            .await?;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        Ok((status, serde_json::from_slice::<serde_json::Value>(&body)?))
+    };
+    // Without Tautulli, the page leaves the section out.
+    let (status, playback) = get("/api/v1/tautulli/playback").await?;
+    assert_eq!(
+        (status, &playback["connected"]),
+        (StatusCode::OK, &json!(false))
+    );
+    let (status, _) = get("/api/v1/tautulli/history").await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let connection = crate::tautulli::tests::tautulli().await?;
+    state.config.write().await.integrations.tautulli = Some(connection);
+    let (_, playback) = get("/api/v1/tautulli/playback").await?;
+    assert_eq!(playback["devices"][0]["player"], "Living Room");
+    let (_, history) = get("/api/v1/tautulli/history?days=7&limit=5").await?;
+    assert_eq!(history["total"], 3);
+    assert_eq!(history["plays"][0]["title"], "Nope");
+    assert_eq!(history["plays"][1]["row_id"], 2);
+
+    cleanup_paths(&[config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn converted_files_are_renamed_by_radarr()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let film = crate::integrations::tests::film_folder()?;

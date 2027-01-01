@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Tautulli.** With `[integrations.tautulli]` set, the Intelligence page shows
+  on which devices AV1 files play as they are and where Plex converts them. The
+  watch history is offered over the API and MCP (`watch_history`, `playback`).
 - **Radarr and Sonarr over the API and MCP.** `arr_files` lists the converted
   files with the quality and the name each would get there, `arr_rename` has
   them renamed (also those converted before renaming was on), and `arr_quality`

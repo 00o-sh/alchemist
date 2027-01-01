@@ -555,6 +555,16 @@ pub struct IntegrationsConfig {
     pub radarr: Option<ArrConnection>,
     #[serde(default)]
     pub sonarr: Option<ArrConnection>,
+    /// Shows how converted files play (Intelligence page) and the history.
+    #[serde(default)]
+    pub tautulli: Option<TautulliConnection>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TautulliConnection {
+    /// Base URL as Alchemist reaches it, e.g. "http://tautulli:8181".
+    pub url: String,
+    pub api_key: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

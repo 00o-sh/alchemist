@@ -14,6 +14,7 @@ pub mod settings;
 pub mod sse;
 pub mod stats;
 pub mod system;
+mod tautulli;
 mod trash;
 pub mod webhooks;
 pub mod wizard;
@@ -716,6 +717,8 @@ fn app_router(state: Arc<AppState>) -> Router {
         .route("/api/arr/files", get(arr::list_arr_files_handler))
         .route("/api/arr/rename", post(arr::rename_arr_files_handler))
         .route("/api/arr/quality", post(arr::set_arr_quality_handler))
+        .route("/api/tautulli/history", get(tautulli::history_handler))
+        .route("/api/tautulli/playback", get(tautulli::playback_handler))
         .route("/api/trash", get(trash::list_trash_handler))
         .route("/api/trash/{id}", delete(trash::delete_trash_handler))
         .route(
@@ -959,6 +962,8 @@ fn v1_api_router() -> Router<Arc<AppState>> {
         .route("/arr/files", get(arr::list_arr_files_handler))
         .route("/arr/rename", post(arr::rename_arr_files_handler))
         .route("/arr/quality", post(arr::set_arr_quality_handler))
+        .route("/tautulli/history", get(tautulli::history_handler))
+        .route("/tautulli/playback", get(tautulli::playback_handler))
         .route("/trash", get(trash::list_trash_handler))
         .route("/trash/{id}", delete(trash::delete_trash_handler))
         .route("/trash/{id}/restore", post(trash::restore_trash_handler))

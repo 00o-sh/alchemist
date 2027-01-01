@@ -16,6 +16,7 @@ pub mod scheduler;
 pub mod server;
 pub mod settings;
 pub mod system;
+pub mod tautulli;
 pub mod update;
 pub mod version;
 pub mod wizard;
