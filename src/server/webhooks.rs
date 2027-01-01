@@ -263,8 +263,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_arr_payload_path(&payload).as_deref(),
-            Some("/media/tv/show/Season 01/episode.mkv")
+            resolve_arr_payload_path(&payload).map(std::path::PathBuf::from),
+            Some("/media/tv/show/Season 01/episode.mkv".into())
         );
     }
 

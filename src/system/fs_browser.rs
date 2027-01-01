@@ -775,8 +775,8 @@ mod tests {
         let crumbs = breadcrumbs(Path::new("/media/movies"));
         assert!(!crumbs.is_empty());
         assert_eq!(
-            crumbs.last().map(|crumb| crumb.path.as_str()),
-            Some("/media/movies")
+            crumbs.last().map(|crumb| Path::new(&crumb.path)),
+            Some(Path::new("/media/movies"))
         );
     }
 

@@ -1398,7 +1398,7 @@ mod analysis_pass_tests {
             .await?;
         assert_eq!(done.len(), 2);
         assert!(root.join("a-out.mkv").exists() && root.join("b-out.mkv").exists());
-        std::fs::remove_dir_all(&root)?;
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 

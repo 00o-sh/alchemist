@@ -43,6 +43,7 @@ async fn mcp_leaves_the_running_job_of_the_server_alone() -> anyhow::Result<()> 
         .await?
         .ok_or_else(|| anyhow::anyhow!("no job"))?;
     assert_eq!(job.status, JobState::Encoding);
-    std::fs::remove_dir_all(dir)?;
+    // Windows keeps the files while the database is open.
+    let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }

@@ -11,3 +11,7 @@ Cargo.lock linguist-generated
 
 # Mark as documentation (optional)
 *.md linguist-documentation
+
+# The same line ends everywhere: some tests read the source, and scripts that
+# run in a container cannot have Windows ones.
+* text=auto eol=lf
