@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Dolby Vision films are left alone.** The GPU encoders drop Dolby Vision, and
+  with the original deleted it was gone for good. Such films are now skipped and
+  listed under skipped jobs. `[transcode] dolby_vision = "hdr10"` (Settings →
+  Transcoding) converts them and keeps their HDR10 picture. Films without one
+  (profile 5) are never converted, as their colours would come out wrong.
+
 - **Exclude list.** `[scanner] exclude_paths` (Settings → System) names files
   and folders that Alchemist leaves alone: scans and the watcher ignore them,
   the queue refuses them, and anything already queued is skipped.

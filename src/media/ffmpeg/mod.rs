@@ -1110,6 +1110,7 @@ mod tests {
             video_end_gap_secs: None,
             video_end_secs: None,
             video_stream_index: Some(0),
+            dolby_vision: None,
         }
     }
 

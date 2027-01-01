@@ -21,7 +21,7 @@ const FFPROBE_ANALYZE_ARGS: &[&str] = &[
     "-print_format",
     "json",
     "-show_entries",
-    "format=duration,size,bit_rate,format_name,format_long_name:stream=codec_type,codec_name,profile,pix_fmt,width,height,coded_width,coded_height,bit_rate,bits_per_raw_sample,channel_layout,channels,avg_frame_rate,r_frame_rate,nb_frames,duration,color_primaries,color_transfer,color_space,color_range,field_order:stream_disposition=default,forced,attached_pic:stream_side_data=side_data_type:stream_tags=language,title:chapter=id",
+    "format=duration,size,bit_rate,format_name,format_long_name:stream=codec_type,codec_name,profile,pix_fmt,width,height,coded_width,coded_height,bit_rate,bits_per_raw_sample,channel_layout,channels,avg_frame_rate,r_frame_rate,nb_frames,duration,color_primaries,color_transfer,color_space,color_range,field_order:stream_disposition=default,forced,attached_pic:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id:stream_tags=language,title:chapter=id",
 ];
 // v2: streams carry `profile` (needed to tell DTS-HD MA from DTS core).
 // v3: metadata carries `video_end_gap_secs` (tail probe).
@@ -33,7 +33,8 @@ const FFPROBE_ANALYZE_ARGS: &[&str] = &[
 //     v5 entries hold an unknown gap.
 // v7: the dispositions are read. Without them, a poster larger than the film
 //     was taken for the film, and no track counted as default or forced.
-const ANALYZER_REPORT_CACHE_SCHEMA: &str = "analysis_report_v7";
+// v8: metadata carries `dolby_vision`. Older entries would convert such films.
+const ANALYZER_REPORT_CACHE_SCHEMA: &str = "analysis_report_v8";
 static FFPROBE_VERSION_MARKER: OnceCell<String> = OnceCell::const_new();
 
 async fn run_ffprobe(args: &[&str], path: &Path) -> Result<std::process::Output> {
@@ -419,6 +420,8 @@ impl Stream {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SideData {
     pub side_data_type: Option<String>,
+    pub dv_profile: Option<u8>,
+    pub dv_bl_signal_compatibility_id: Option<u8>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -635,6 +638,7 @@ impl AnalyzerTrait for FfmpegAnalyzer {
                 video_end_gap_secs: video_end.gap_secs,
                 video_end_secs: video_end.end_secs,
                 video_stream_index: Some(video_stream_index),
+                dolby_vision: dolby_vision(video_stream),
             };
 
             let analysis_report = build_analyzer_report(
@@ -783,7 +787,7 @@ impl Analyzer {
                 "-print_format",
                 "json",
                 "-show_entries",
-                "format=duration,size,bit_rate,format_name,format_long_name:stream=codec_type,codec_name,pix_fmt,width,height,coded_width,coded_height,bit_rate,bits_per_raw_sample,channel_layout,channels,avg_frame_rate,r_frame_rate,nb_frames,duration,color_primaries,color_transfer,color_space,color_range,field_order:stream_disposition=default,forced,attached_pic:stream_side_data=side_data_type:stream_tags=language,title:chapter=id",
+                "format=duration,size,bit_rate,format_name,format_long_name:stream=codec_type,codec_name,pix_fmt,width,height,coded_width,coded_height,bit_rate,bits_per_raw_sample,channel_layout,channels,avg_frame_rate,r_frame_rate,nb_frames,duration,color_primaries,color_transfer,color_space,color_range,field_order:stream_disposition=default,forced,attached_pic:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id:stream_tags=language,title:chapter=id",
             ],
             path,
         )
@@ -1238,7 +1242,7 @@ fn build_analyzer_report(
     if has_bt2020_metadata && has_missing_color_transfer {
         push_label(&mut labels, AnalyzerLabel::Bt2020WithoutTransfer);
     }
-    if has_dolby_vision_metadata(video_stream) {
+    if dolby_vision(video_stream).is_some() {
         push_label(&mut labels, AnalyzerLabel::DolbyVisionMetadata);
     }
     if video_stream
@@ -1376,13 +1380,21 @@ fn subtitle_codec_is_styled(codec_name: &str) -> bool {
     matches!(codec_name.to_ascii_lowercase().as_str(), "ass" | "ssa")
 }
 
-fn has_dolby_vision_metadata(stream: &Stream) -> bool {
-    stream.side_data_list.iter().any(|side_data| {
-        side_data.side_data_type.as_deref().is_some_and(|value| {
-            value.to_ascii_lowercase().contains("dovi")
-                || value.to_ascii_lowercase().contains("dolby vision")
+/// What the stream's Dolby Vision record says, if it has one.
+fn dolby_vision(stream: &Stream) -> Option<crate::media::pipeline::DolbyVision> {
+    stream
+        .side_data_list
+        .iter()
+        .find(|side_data| {
+            side_data.side_data_type.as_deref().is_some_and(|value| {
+                let value = value.to_ascii_lowercase();
+                value.contains("dovi") || value.contains("dolby vision")
+            })
         })
-    })
+        .map(|side_data| crate::media::pipeline::DolbyVision {
+            profile: side_data.dv_profile,
+            compatibility: side_data.dv_bl_signal_compatibility_id,
+        })
 }
 
 fn field_order_is_interlaced(field_order: &str) -> bool {
@@ -1525,6 +1537,7 @@ mod tests {
             video_end_gap_secs: None,
             video_end_secs: None,
             video_stream_index: Some(0),
+            dolby_vision: None,
         }
     }
 
@@ -1973,6 +1986,8 @@ mod tests {
         video.field_order = Some("tt".to_string());
         video.side_data_list = vec![SideData {
             side_data_type: Some("DOVI configuration record".to_string()),
+            dv_profile: Some(8),
+            dv_bl_signal_compatibility_id: Some(1),
         }];
         let warnings = vec![
             AnalysisWarning::MissingVideoBitrate,
@@ -2299,6 +2314,80 @@ mod tests {
             .count();
         assert_eq!(posters, 1);
         let _ = std::fs::remove_file(file);
+        Ok(())
+    }
+
+    /// Writes a Dolby Vision record into the video track of an MP4 whose `moov`
+    /// comes last, so that no sample offset changes.
+    fn add_dolby_vision_record(file: &Path, profile: u16, compatibility: u8) -> anyhow::Result<()> {
+        let mut bytes = std::fs::read(file)?;
+        let find = |bytes: &[u8], from: usize, name: &[u8]| {
+            bytes[from..]
+                .windows(4)
+                .position(|window| window == name)
+                .map(|at| from + at - 4)
+                .ok_or_else(|| anyhow::anyhow!("no {name:?} box"))
+        };
+        let mut record = vec![0, 0, 0, 32];
+        record.extend(b"dvcC");
+        record.extend([1, 0]);
+        // Profile (7 bits), level 6 (6 bits), then RPU, no EL, BL.
+        record.extend(((profile << 9) | (6 << 3) | 0b101).to_be_bytes());
+        record.push(compatibility << 4);
+        record.resize(32, 0);
+
+        let mut from = bytes
+            .windows(4)
+            .rposition(|window| window == b"moov")
+            .ok_or_else(|| anyhow::anyhow!("no moov box"))?
+            - 4;
+        let mut end = 0;
+        for name in [
+            b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"avc1",
+        ] {
+            let at = find(&bytes, from, name)?;
+            let size = u32::from_be_bytes(bytes[at..at + 4].try_into()?);
+            bytes[at..at + 4].copy_from_slice(&(size + 32).to_be_bytes());
+            end = at + size as usize;
+            from = at + 4;
+        }
+        bytes.splice(end..end, record);
+        std::fs::write(file, bytes)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_dolby_vision_record_is_read_from_the_file() -> anyhow::Result<()> {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return Ok(());
+        }
+        for record in [None, Some((8, 1)), Some((5, 0))] {
+            let file = std::env::temp_dir().join(format!("dovi_{}.mp4", rand::random::<u64>()));
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .args(["testsrc=size=160x120:rate=24:duration=1", "-c:v", "libx264"])
+                .arg(&file)
+                .status()?;
+            assert!(status.success());
+            if let Some((profile, compatibility)) = record {
+                add_dolby_vision_record(&file, profile, compatibility)?;
+            }
+            let found = FfmpegAnalyzer.analyze(&file).await?.metadata.dolby_vision;
+            let _ = std::fs::remove_file(&file);
+            assert_eq!(
+                found,
+                record.map(
+                    |(profile, compatibility)| crate::media::pipeline::DolbyVision {
+                        profile: u8::try_from(profile).ok(),
+                        compatibility: Some(compatibility),
+                    }
+                )
+            );
+        }
         Ok(())
     }
 

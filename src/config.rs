@@ -452,6 +452,8 @@ pub struct TranscodeConfig {
     /// Which queued file is encoded next.
     #[serde(default)]
     pub queue_order: QueueOrder,
+    #[serde(default)]
+    pub dolby_vision: DolbyVisionMode,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -528,6 +530,20 @@ pub enum QueueOrder {
     /// The one expected to free the most space, a rough estimate from its
     /// size, length and resolution.
     BiggestSavings,
+}
+
+/// What to do with a Dolby Vision film. The encoders in use drop the Dolby
+/// Vision part of the picture, so converting one loses it for good once the
+/// original is gone. Films with no other picture in them (profile 5) are left
+/// alone in either mode: their colours would be wrong.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DolbyVisionMode {
+    /// Leave the film as it is.
+    #[default]
+    Skip,
+    /// Convert it and keep the HDR10 (or HLG, SDR) picture under it.
+    Hdr10,
 }
 
 /// Radarr/Sonarr connections. Used to learn a title's original language, to
@@ -1204,6 +1220,7 @@ impl Default for Config {
                 max_source_height: 0,
                 lossless_audio: LosslessAudioMode::Opus,
                 queue_order: QueueOrder::Added,
+                dolby_vision: DolbyVisionMode::Skip,
             },
             hardware: HardwareConfig {
                 preferred_vendor: None,

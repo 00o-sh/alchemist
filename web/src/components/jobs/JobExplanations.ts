@@ -91,6 +91,20 @@ export function humanizeSkipReason(reason: string): ExplanationView {
                     : `The video stream ends ${measured.gap_secs ?? "?"} s before the audio, so the file looks truncated or damaged; skipped to keep the original safe.`,
                 "Replace the file with a complete copy, or repair it, then rescan.",
             );
+        case "dolby_vision":
+            return makeDecision(
+                "dolby_vision",
+                "Dolby Vision kept",
+                "The film has Dolby Vision, which a conversion would drop, leaving plain HDR10. Alchemist leaves it as it is.",
+                "To convert these films anyway, set Dolby Vision to \"Convert to HDR10\" in Settings -> Transcoding.",
+            );
+        case "dolby_vision_only":
+            return makeDecision(
+                "dolby_vision_only",
+                "Dolby Vision without another picture",
+                "The film has Dolby Vision and no plain HDR10 picture under it. A conversion would turn its colours green and purple, so Alchemist never converts it.",
+                "Replace it with a version that also has HDR10 if you want it converted.",
+            );
         case "bpp_below_threshold":
             return makeDecision(
                 "bpp_below_threshold",
