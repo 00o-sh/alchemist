@@ -1577,6 +1577,13 @@ impl Config {
             self.notifications.targets = targets;
         }
 
+        // The targets hold everything now. Left here, the old settings would
+        // bring a target back after the last one is deleted.
+        self.notifications.discord_webhook = None;
+        self.notifications.webhook_url = None;
+        self.notifications.notify_on_complete = false;
+        self.notifications.notify_on_failure = false;
+
         for target in &mut self.notifications.targets {
             target.migrate_legacy_shape();
         }
@@ -1746,6 +1753,12 @@ mod tests {
             config.notifications.targets[0].events,
             vec!["encode.completed".to_string(), "encode.failed".to_string()]
         );
+
+        // Deleted targets do not come back at the next start.
+        config.notifications.targets.clear();
+        config.canonicalize_for_save();
+        config.migrate_legacy_notifications();
+        assert!(config.notifications.targets.is_empty());
     }
 
     #[test]

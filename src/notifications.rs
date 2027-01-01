@@ -192,6 +192,11 @@ fn quiet_hours_suppress_event(event_key: &str) -> bool {
     event_key != crate::config::NOTIFICATION_EVENT_ENCODE_FAILED
 }
 
+/// A file name can hold `@everyone`, and that must not ring every phone.
+fn discord_bot_message(message: &str) -> serde_json::Value {
+    json!({ "content": message, "allowed_mentions": { "parse": [] } })
+}
+
 impl NotificationManager {
     pub fn new(db: Db, config: Arc<RwLock<Config>>) -> Self {
         Self {
@@ -804,7 +809,7 @@ impl NotificationManager {
                 config.channel_id
             ))
             .header("Authorization", format!("Bot {}", config.bot_token))
-            .json(&json!({ "content": message }))
+            .json(&discord_bot_message(&message))
             .send()
             .await?
             .error_for_status()?;
@@ -1037,7 +1042,7 @@ impl NotificationManager {
                         config.channel_id
                     ))
                     .header("Authorization", format!("Bot {}", config.bot_token))
-                    .json(&json!({ "content": message }))
+                    .json(&discord_bot_message(&message))
                     .send()
                     .await?
                     .error_for_status()?;
@@ -1899,5 +1904,12 @@ mod tests {
 
         let _ = std::fs::remove_file(db_path);
         Ok(())
+    }
+
+    #[test]
+    fn a_file_name_cannot_mention_everyone_on_discord() {
+        let body = discord_bot_message("@everyone.mkv is done");
+        assert_eq!(body["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(body["content"], "@everyone.mkv is done");
     }
 }

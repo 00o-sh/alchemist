@@ -2099,6 +2099,24 @@ async fn setup_makes_one_account_only() -> std::result::Result<(), Box<dyn std::
 }
 
 #[tokio::test]
+async fn a_second_scan_does_not_start_while_one_runs()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let (state, app, config_path, db_path) = build_test_app(false, 8, |_| {}).await?;
+    let token = create_session(state.db.as_ref()).await?;
+    let scan = || {
+        let request = bearer_json_request(Method::POST, "/api/scan", &token, json!({}));
+        app.clone().oneshot(request)
+    };
+    {
+        let _running = state.library_scanner.direct_scan.lock().await;
+        assert_eq!(scan().await?.status(), StatusCode::CONFLICT);
+    }
+    assert_eq!(scan().await?.status(), StatusCode::OK);
+    cleanup_paths(&[config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_logout_that_fails_says_so() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (state, app, config_path, db_path) = build_test_app(false, 8, |_| {}).await?;
     let token = create_session(state.db.as_ref()).await?;

@@ -918,6 +918,25 @@ fn mask_toml_string(table: &mut toml::Table, key: &str) -> bool {
     }
 }
 
+/// A setting that is commented out can still hold a key that works.
+fn without_commented_secrets(raw_toml: &str) -> String {
+    let names = [SECRET_KEYS, &["api_key", "discord_webhook", "endpoint_url"]].concat();
+    raw_toml
+        .split_inclusive('\n')
+        .map(|line| {
+            let secret = line.trim_start().starts_with('#')
+                && names
+                    .iter()
+                    .any(|name| line.contains(name) && line.contains('='));
+            if secret {
+                "# (a commented-out secret is not shown)\n"
+            } else {
+                line
+            }
+        })
+        .collect()
+}
+
 /// Mask the outbound secrets in raw config TOML for the config editor: the
 /// same fields [`mask_config_secrets`] masks, found in the file's own
 /// layout. A file without secrets is returned verbatim; one with secrets is
@@ -925,8 +944,15 @@ fn mask_toml_string(table: &mut toml::Table, key: &str) -> bool {
 /// save). TOML that does not parse is an error: the text is never returned
 /// unmasked.
 pub fn mask_raw_config_secrets(raw_toml: &str) -> Result<String> {
-    let mut table: toml::Table = toml::from_str(raw_toml)
-        .map_err(|err| AlchemistError::Config(format!("config file is not valid TOML: {err}")))?;
+    let mut table: toml::Table = toml::from_str(raw_toml).map_err(|err| {
+        // The full text of the error quotes the line, and that can be a key.
+        let line = err.span().and_then(|span| raw_toml.get(..span.start));
+        let line = line.map_or(1, |before| before.matches('\n').count() + 1);
+        AlchemistError::Config(format!(
+            "config file is not valid TOML: line {line}: {}",
+            err.message()
+        ))
+    })?;
     let mut changed = false;
 
     if let Some(notifications) = table
@@ -967,7 +993,7 @@ pub fn mask_raw_config_secrets(raw_toml: &str) -> Result<String> {
     }
 
     if !changed {
-        return Ok(raw_toml.to_string());
+        return Ok(without_commented_secrets(raw_toml));
     }
     toml::to_string_pretty(&table).map_err(|err| AlchemistError::Config(err.to_string()))
 }
@@ -1546,7 +1572,19 @@ api_key = "TAUTULLIKEY"
         let plain = "# keep me\n[system]\nmetrics_enabled = true\n";
         assert_eq!(mask_raw_config_secrets(plain).ok().as_deref(), Some(plain));
 
+        let commented = "# keep me\n  #api_key = \"OLDKEY\"\n[system]\nmetrics_enabled = true\n";
+        let shown = mask_raw_config_secrets(commented).unwrap_or_default();
+        assert!(shown.contains("# keep me") && shown.contains("metrics_enabled"));
+        assert!(!shown.contains("OLDKEY"), "{shown}");
+
         // Unparseable text is an error, never echoed back.
-        assert!(mask_raw_config_secrets("api_key = \"RADARRKEY\"\n[[[").is_err());
+        let Err(err) = mask_raw_config_secrets("a = 1\napi_key = \"RADARRKEY\" oops\n") else {
+            panic!("this is not TOML");
+        };
+        let err = err.to_string();
+        assert!(
+            !err.contains("RADARRKEY") && err.contains("line 2"),
+            "{err}"
+        );
     }
 }

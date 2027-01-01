@@ -84,6 +84,7 @@ pub async fn restore(db: &Db, id: i64, now: i64) -> Result<Restored> {
         PathBuf::from(&item.trash_path),
         PathBuf::from(&item.original_path),
     );
+    refuse_links(&from).await?;
     if tokio::fs::try_exists(&path).await? {
         return Err(problem(format!(
             "{} exists already; nothing was changed",
@@ -125,6 +126,7 @@ pub async fn delete(db: &Db, id: i64) -> Result<()> {
     if trash_folder(file).is_none() {
         return Err(problem(format!("{} is not in the trash", file.display())));
     }
+    refuse_links(file).await?;
     match tokio::fs::remove_file(file).await {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
         _ => {}
@@ -162,6 +164,23 @@ fn trash_folder(file: &Path) -> Option<&Path> {
     file.ancestors()
         .skip(1)
         .find(|folder| folder.file_name().is_some_and(|name| name == FOLDER))
+}
+
+/// A link in place of a folder of the trash would lead to files elsewhere.
+async fn refuse_links(file: &Path) -> Result<()> {
+    let top = trash_folder(file);
+    for folder in file.ancestors().skip(1) {
+        match tokio::fs::symlink_metadata(folder).await {
+            Ok(found) if found.is_symlink() => {
+                return Err(problem(format!("{} is a link", folder.display())));
+            }
+            _ => {}
+        }
+        if Some(folder) == top {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Removes the folders a file leaves behind, up to the trash folder itself.
@@ -334,6 +353,34 @@ mod tests {
         library.db.add_trash_item(&item).await?;
         empty_expired(&library.db, 10).await?;
         assert!(library.converted.exists());
+        std::fs::remove_dir_all(library.root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_inside_the_trash_is_not_followed() -> anyhow::Result<()> {
+        let library = library().await?;
+        let (trash, elsewhere) = (library.root.join(FOLDER), library.root.join("elsewhere"));
+        std::fs::create_dir_all(&trash)?;
+        std::fs::create_dir_all(&elsewhere)?;
+        std::fs::write(elsewhere.join("Film.mkv"), "another film")?;
+        std::os::unix::fs::symlink(&elsewhere, trash.join("1-2"))?;
+        let item = TrashItem {
+            id: 0,
+            job_id: library.job_id,
+            original_path: library.root.join("back.mkv").to_string_lossy().into_owned(),
+            trash_path: trash.join("1-2/Film.mkv").to_string_lossy().into_owned(),
+            kind: trash::ORIGINAL.to_string(),
+            size_bytes: 3,
+            trashed_at: 0,
+            delete_after: 0,
+        };
+        library.db.add_trash_item(&item).await?;
+        let listed = library.db.list_trash().await?;
+        assert!(restore(&library.db, listed[0].id, 1).await.is_err());
+        assert!(delete(&library.db, listed[0].id).await.is_err());
+        assert!(elsewhere.join("Film.mkv").exists());
         std::fs::remove_dir_all(library.root)?;
         Ok(())
     }
