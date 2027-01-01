@@ -933,7 +933,7 @@ async fn run() -> Result<()> {
                 // Every minute, for the files that were queued meanwhile.
                 let Some(played) = &played else { continue };
                 match db
-                    .note_recently_played(|path| played.includes(&libraries, Path::new(path)))
+                    .note_recently_played(|path| played.find(&libraries, Path::new(path)))
                     .await
                 {
                     Ok(count) if asked => {

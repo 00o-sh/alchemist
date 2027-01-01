@@ -363,7 +363,8 @@ fn sample_transcode_payload() -> TranscodeSettingsPayload {
         stream_rules: crate::config::StreamRules::default(),
         lossless_audio: None,
         queue_order: None,
-        leave_watched: None,
+        leave_watched_shows: None,
+        leave_watched_movies: None,
         dolby_vision: None,
         max_source_height: None,
     }

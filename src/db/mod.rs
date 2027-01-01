@@ -12,6 +12,7 @@ pub mod trash;
 mod types;
 
 pub use events::*;
+pub use jobs::Watched;
 pub use steps::*;
 pub use trash::TrashItem;
 pub use types::*;

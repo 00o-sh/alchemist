@@ -119,7 +119,8 @@ impl ConfigWizard {
                 max_source_height: 0,
                 lossless_audio: crate::config::LosslessAudioMode::Opus,
                 queue_order: crate::config::QueueOrder::Added,
-                leave_watched: false,
+                leave_watched_shows: false,
+                leave_watched_movies: false,
                 dolby_vision: crate::config::DolbyVisionMode::Skip,
             },
             hardware: crate::config::HardwareConfig {

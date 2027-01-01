@@ -3,6 +3,7 @@
 //! and devices in this house.
 
 use crate::config::TautulliConnection;
+use crate::db::Watched;
 use futures::StreamExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -277,30 +278,64 @@ fn plain_title(title: &str) -> String {
 /// The films and shows that somebody played.
 #[derive(Debug, Default)]
 pub struct Played {
-    titles: HashSet<String>,
+    movies: HashSet<String>,
+    shows: HashSet<String>,
+}
+
+/// Whether a file is an episode by its name ("S01E02", "1x02") or its folder
+/// ("Season 1", "Specials").
+fn is_episode(file: &Path) -> bool {
+    let folder = file.parent().and_then(Path::file_name);
+    let folder = folder.map(|name| name.to_string_lossy().to_lowercase());
+    if folder.is_some_and(|name| name.starts_with("season ") || name == "specials") {
+        return true;
+    }
+    let digits = |text: &str, most: usize| {
+        (1..=most).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let name = file.file_stem().map(|name| name.to_string_lossy());
+    name.unwrap_or_default()
+        .to_lowercase()
+        .split(|character: char| !character.is_alphanumeric())
+        .any(|word| {
+            // "s01e02e03" holds more than one.
+            let long = word.strip_prefix('s').and_then(|rest| {
+                let (season, episodes) = rest.split_once('e')?;
+                Some(digits(season, 4) && episodes.split('e').all(|episode| digits(episode, 4)))
+            });
+            let short = word
+                .split_once('x')
+                .map(|(season, episode)| digits(season, 2) && digits(episode, 3));
+            long.unwrap_or(false) || short.unwrap_or(false)
+        })
 }
 
 impl Played {
-    /// Whether `file` belongs to one of them, by the folder it has in its
-    /// library: "/tv/Friends (1994)/Season 01/…" is Friends.
-    pub fn includes(&self, libraries: &[PathBuf], file: &Path) -> bool {
+    /// Which of them `file` belongs to, by the folder it has in its library:
+    /// "/tv/Friends (1994)/Season 01/…" is Friends. An episode is never taken
+    /// for a film of the same name.
+    pub fn find(&self, libraries: &[PathBuf], file: &Path) -> Option<Watched> {
         let inside = libraries
             .iter()
             .filter_map(|library| file.strip_prefix(library).ok())
             .min_by_key(|inside| inside.as_os_str().len())
             .unwrap_or(file);
         let mut parts = inside.components();
-        let Some(first) = parts.next() else {
-            return false;
-        };
-        let first = Path::new(first.as_os_str());
+        let first = Path::new(parts.next()?.as_os_str());
         // A film right in the library folder goes by its own name.
         let name = if parts.next().is_some() {
             first.file_name()
         } else {
             first.file_stem()
         };
-        name.is_some_and(|name| self.titles.contains(&plain_title(&name.to_string_lossy())))
+        let title = plain_title(&name?.to_string_lossy());
+        if !is_episode(file) && self.movies.contains(&title) {
+            Some(Watched::Movie)
+        } else if self.shows.contains(&title) {
+            Some(Watched::Show)
+        } else {
+            None
+        }
     }
 }
 
@@ -340,17 +375,18 @@ pub async fn played(connection: &TautulliConnection, days: u32) -> Result<Played
         )
         .await?;
         let count = rows.data.len();
-        played.titles.extend(rows.data.into_iter().map(|row| {
-            plain_title(if row.grandparent_title.is_empty() {
-                &row.title
+        for row in rows.data {
+            if row.grandparent_title.is_empty() {
+                played.movies.insert(plain_title(&row.title));
             } else {
-                &row.grandparent_title
-            })
-        }));
-        played.titles.remove("");
+                played.shows.insert(plain_title(&row.grandparent_title));
+            }
+        }
+        played.movies.remove("");
+        played.shows.remove("");
         if count < PAGE {
             // A history that is gone must not read as "nobody watches anything".
-            if played.titles.is_empty() {
+            if played.movies.is_empty() && played.shows.is_empty() {
                 return Err(format!("Tautulli knows of no plays in {days} days"));
             }
             return Ok(played);
@@ -447,15 +483,26 @@ pub(crate) mod tests {
             .await
             .map_err(anyhow::Error::msg)?;
         let libraries = [PathBuf::from("/tv"), PathBuf::from("/movies")];
-        let includes = |path: &str| played.includes(&libraries, Path::new(path));
-        assert!(includes(
-            "/tv/Friends (1994)/Season 01/Friends - S01E01.mkv"
-        ));
-        assert!(includes(
-            "/movies/Nope (2022)/Nope (2022) (Remux-2160p).mkv"
-        ));
-        assert!(includes("/movies/Nope (2022).mkv"));
-        assert!(!includes("/tv/Stargate SG-1/Season 01/Friends.mkv"));
+        let find = |path: &str| played.find(&libraries, Path::new(path));
+        assert_eq!(
+            find("/tv/Friends (1994)/Season 01/Friends - S01E01.mkv"),
+            Some(Watched::Show)
+        );
+        assert_eq!(
+            find("/movies/Nope (2022)/Nope (2022) (Remux-2160p).mkv"),
+            Some(Watched::Movie)
+        );
+        assert_eq!(find("/movies/Nope (2022).mkv"), Some(Watched::Movie));
+        assert_eq!(find("/tv/Stargate SG-1/Season 01/Friends.mkv"), None);
+        // An episode of a show that shares its name with a film.
+        assert_eq!(find("/tv/Nope/Nope - S01E01.mkv"), None);
+        assert_eq!(find("/tv/Nope/Season 1/Pilot.mkv"), None);
+        assert_eq!(find("/tv/Nope/nope.1x02.mkv"), None);
+        assert_eq!(find("/tv/Nope/nope.s01e01e02.mkv"), None);
+        assert_eq!(
+            find("/movies/Nope (2022)/nope.1920x1080.mkv"),
+            Some(Watched::Movie)
+        );
         assert_eq!(
             plain_title("Mission: Impossible – Fallout"),
             plain_title("Mission Impossible - Fallout (2018)")

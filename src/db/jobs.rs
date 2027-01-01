@@ -103,19 +103,29 @@ macro_rules! expected_savings_sql {
 macro_rules! unwatched_first_sql {
     () => {
         concat!(
-            "COALESCE(recently_played, 1) ASC, ",
+            "COALESCE(recently_played, 1) > 0 ASC, ",
             expected_savings_sql!()
         )
     };
 }
 
+/// What somebody played lately. `jobs.recently_played` holds 0 for a file of
+/// neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Watched {
+    Movie = 1,
+    Show = 2,
+}
+
 /// Which queued files may be taken. One of which it is not known yet whether it
 /// was played is left alone as well.
 fn allowed_sql(queue: QueueRule) -> &'static str {
-    if queue.leave_watched {
-        "COALESCE(recently_played, 1) = 0"
-    } else {
-        "1 = 1"
+    // See `Watched` for the values.
+    match (queue.leave_watched_shows, queue.leave_watched_movies) {
+        (true, true) => "COALESCE(recently_played, 1) = 0",
+        (true, false) => "COALESCE(recently_played, 2) <> 2",
+        (false, true) => "COALESCE(recently_played, 1) <> 1",
+        (false, false) => "1 = 1",
     }
 }
 
@@ -1746,8 +1756,11 @@ impl Db {
 
     /// Notes which queued files belong to something that was played lately.
     /// Returns how many are not.
-    pub async fn note_recently_played(&self, played: impl Fn(&str) -> bool) -> Result<usize> {
-        let queued: Vec<(i64, String, Option<bool>)> = sqlx::query_as(
+    pub async fn note_recently_played(
+        &self,
+        played: impl Fn(&str) -> Option<Watched>,
+    ) -> Result<usize> {
+        let queued: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
             "SELECT id, input_path, recently_played FROM jobs
              WHERE status = 'queued' AND archived = 0",
         )
@@ -1756,8 +1769,8 @@ impl Db {
         let mut unwatched = 0;
         let mut changed = Vec::new();
         for (id, path, before) in queued {
-            let played = played(&path);
-            unwatched += usize::from(!played);
+            let played = played(&path).map_or(0, |watched| watched as i64);
+            unwatched += usize::from(played == 0);
             if before != Some(played) {
                 changed.push((id, played));
             }
@@ -2437,7 +2450,7 @@ mod tests {
         assert_eq!(next, Some(ids[0]));
 
         let unwatched = db
-            .note_recently_played(|path| path.starts_with("friends"))
+            .note_recently_played(|path| path.starts_with("friends").then_some(Watched::Show))
             .await?;
         assert_eq!(unwatched, 2);
         let mut claimed = Vec::new();
@@ -2460,7 +2473,7 @@ mod tests {
             std::env::temp_dir().join(format!("alchemist_watched_{}.db", rand::random::<u64>()));
         let db = Db::new(db_path.to_string_lossy().as_ref()).await?;
         let mut ids = Vec::new();
-        for name in ["friends.mkv", "old.mkv"] {
+        for name in ["friends.mkv", "old.mkv", "nope.mkv"] {
             let output = format!("out-{name}");
             db.enqueue_job(Path::new(name), Path::new(&output), SystemTime::UNIX_EPOCH)
                 .await?;
@@ -2471,20 +2484,39 @@ mod tests {
         db.set_job_priority(ids[0], 100).await?;
         let leave = QueueRule {
             order: QueueOrder::Added,
-            leave_watched: true,
+            leave_watched_shows: true,
+            leave_watched_movies: true,
         };
         let mode = crate::config::EngineMode::Throughput;
         // Nothing is known yet, so nothing is touched.
         assert!(db.get_next_job(leave).await?.is_none());
         assert!(db.claim_next_job_with_mode(mode, leave).await?.is_none());
 
-        db.note_recently_played(|path| path.starts_with("friends"))
-            .await?;
+        db.note_recently_played(|path| match path {
+            "friends.mkv" => Some(Watched::Show),
+            "nope.mkv" => Some(Watched::Movie),
+            _ => None,
+        })
+        .await?;
         assert_eq!(db.get_queue_position(ids[0], leave).await?, None);
         assert_eq!(db.get_queue_position(ids[1], leave).await?, Some(1));
         let claimed = db.claim_next_job_with_mode(mode, leave).await?;
         assert_eq!(claimed.map(|job| job.id), Some(ids[1]));
         assert!(db.claim_next_job_with_mode(mode, leave).await?.is_none());
+
+        // Each has its own switch.
+        let only_shows = QueueRule {
+            leave_watched_movies: false,
+            ..leave
+        };
+        let only_movies = QueueRule {
+            leave_watched_shows: false,
+            ..leave
+        };
+        assert_eq!(db.get_queue_position(ids[0], only_shows).await?, None);
+        assert_eq!(db.get_queue_position(ids[2], only_shows).await?, Some(1));
+        assert_eq!(db.get_queue_position(ids[0], only_movies).await?, Some(1));
+        assert_eq!(db.get_queue_position(ids[2], only_movies).await?, None);
 
         db.forget_recently_played().await?;
         assert!(db.claim_next_job_with_mode(mode, leave).await?.is_none());

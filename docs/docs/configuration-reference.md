@@ -38,7 +38,8 @@ manual update guidance instead.
 | Field | Type | Default | Description |
 |------|------|---------|-------------|
 | `queue_order` | string | `added` | Which queued file of the same priority goes first: `added` (oldest), `biggest_savings` (the one likely to free the most space) or `unwatched_first` (films and shows that nobody played in the last 12 months, the biggest savings first; needs `[integrations.tautulli]`, and goes by the folder name of the film or show) |
-| `leave_watched` | bool | `false` | Leave films and shows alone that somebody played in the last 12 months. They wait in the queue, whatever their priority, until this is off or a year has passed. One episode counts for the whole show. Files of which it is not known yet wait as well. Needs `[integrations.tautulli]`, and goes by the folder name of the film or show |
+| `leave_watched_shows` | bool | `false` | Leave shows alone of which somebody played an episode in the last 12 months. They wait in the queue, whatever their priority, until this is off or a year has passed. Files of which it is not known yet wait as well, usually a minute. Needs `[integrations.tautulli]`, and goes by the folder name of the show |
+| `leave_watched_movies` | bool | `false` | The same for films that somebody played in the last 12 months |
 | `size_reduction_threshold` | float | `0.3` | Minimum predicted size reduction required before a transcode is worth doing |
 | `min_bpp_threshold` | float | `0.1` | Minimum bits-per-pixel threshold used by the planner to decide whether a file is already efficiently compressed |
 | `min_file_size_mb` | int | `50` | Skip files smaller than this size |

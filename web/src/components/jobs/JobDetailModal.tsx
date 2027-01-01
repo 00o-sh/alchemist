@@ -189,7 +189,7 @@ export function JobDetailModal({
                                 )}
                                 {status === "queued" && focusedJob.left_for_viewers && (
                                     <p className="text-sm text-helios-slate">
-                                        Left alone: somebody played this in the last 12 months, or that is not known yet. It waits until "Leave what people watch alone" is off.
+                                        Left alone: somebody played this in the last 12 months, or that is not known yet. It waits until that setting is off under Settings → Transcoding.
                                     </p>
                                 )}
                                 {status === "queued" && processorStatus?.blocked_reason && (
