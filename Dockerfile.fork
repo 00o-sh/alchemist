@@ -30,7 +30,10 @@ RUN cargo chef cook --locked --release --recipe-path recipe.json
 COPY . .
 # rust-embed picks the built pages up from here.
 COPY --from=frontend-builder /app/web/dist ./web/dist
-RUN cargo build --locked --release
+# Down here, so that a new version does not build the dependencies again.
+ARG ALCHEMIST_VERSION
+RUN ALCHEMIST_VERSION="${ALCHEMIST_VERSION:-$(tr -d '[:space:]' < VERSION)}" \
+    cargo build --locked --release
 
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
@@ -105,6 +108,9 @@ ENV ALCHEMIST_CONFIG_PATH=/config/config.toml \
     ALCHEMIST_DATA_DIR=/config \
     HOME=/config \
     RUST_LOG=info
+
+ARG ALCHEMIST_VERSION
+LABEL org.opencontainers.image.version="${ALCHEMIST_VERSION}"
 
 USER nobody:nogroup
 WORKDIR /config
