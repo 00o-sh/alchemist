@@ -217,6 +217,7 @@ impl JobWithHealthIssueRow {
 pub struct DuplicateCandidate {
     pub id: i64,
     pub input_path: String,
+    pub output_path: String,
     pub status: String,
 }
 

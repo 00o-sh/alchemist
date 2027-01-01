@@ -244,7 +244,7 @@ export default function LibraryIntelligence() {
                     <section className="space-y-3">
                         <h2 className="text-sm font-semibold text-helios-ink">Duplicates</h2>
                         {data.duplicate_groups.length === 0 ? (
-                            <p className="text-sm text-helios-slate">No duplicates found. Every file name in the library is unique.</p>
+                            <p className="text-sm text-helios-slate">No film is in the library more than once.</p>
                         ) : (
                             <div className="divide-y divide-helios-line/80 rounded-md border border-helios-line">
                                 {data.duplicate_groups.map((group) => (

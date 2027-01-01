@@ -59,7 +59,7 @@ complete.
 
 ## Intelligence
 
-- Duplicate groups by basename
+- Duplicates: files with the same name, and versions of a film side by side in its folder
 - Remux-only opportunities
 - Wasteful audio layout recommendations
 - Commentary / descriptive-track cleanup candidates

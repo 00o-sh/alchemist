@@ -228,9 +228,6 @@ pub(crate) async fn processor_status_handler(State(state): State<Arc<AppState>>)
 }
 
 pub(crate) async fn library_intelligence_handler(State(state): State<Arc<AppState>>) -> Response {
-    use std::collections::HashMap;
-    use std::path::Path;
-
     {
         let guard = state.library_intelligence_cache.lock().await;
         if let Some((payload, cached_at)) = guard.as_ref()
@@ -252,39 +249,38 @@ pub(crate) async fn library_intelligence_handler(State(state): State<Arc<AppStat
         }
     };
 
-    let mut groups: HashMap<String, Vec<_>> = HashMap::new();
-    for candidate in duplicate_candidates {
-        let stem = Path::new(&candidate.input_path)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if stem.is_empty() {
-            continue;
+    // Looks at files that may be on a slow share.
+    let found = match tokio::task::spawn_blocking(move || {
+        super::duplicates::find(duplicate_candidates, |path| path.is_file())
+    })
+    .await
+    {
+        Ok(found) => found,
+        Err(err) => {
+            error!("The duplicate search failed: {err}");
+            return api_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "GET_DUPLICATES_FAILED",
+                err.to_string(),
+            );
         }
-        groups.entry(stem).or_default().push(candidate);
-    }
-
-    let mut duplicate_groups: Vec<DuplicateGroup> = groups
+    };
+    let duplicate_groups: Vec<DuplicateGroup> = found
         .into_iter()
-        .filter(|(_, paths)| paths.len() > 1)
-        .map(|(stem, paths)| {
-            let count = paths.len();
-            DuplicateGroup {
-                stem,
-                count,
-                paths: paths
-                    .into_iter()
-                    .map(|candidate| DuplicatePath {
-                        id: candidate.id,
-                        path: candidate.input_path,
-                        status: candidate.status,
-                    })
-                    .collect(),
-            }
+        .map(|(stem, copies)| DuplicateGroup {
+            stem,
+            count: copies.len(),
+            paths: copies
+                .into_iter()
+                .map(|copy| DuplicatePath {
+                    id: copy.id,
+                    path: copy.path,
+                    status: copy.status,
+                })
+                .collect(),
         })
         .collect();
 
-    duplicate_groups.sort_by(|a, b| b.count.cmp(&a.count).then(a.stem.cmp(&b.stem)));
     let total_duplicates = duplicate_groups.iter().map(|group| group.count - 1).sum();
 
     let mut recommendations = Vec::new();
