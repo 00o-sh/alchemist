@@ -530,6 +530,9 @@ pub enum QueueOrder {
     /// The one expected to free the most space, a rough estimate from its
     /// size, length and resolution.
     BiggestSavings,
+    /// Films and shows that nobody played in the last 12 months, as Tautulli
+    /// knows it. Among those, and among the rest, the biggest savings first.
+    UnwatchedFirst,
 }
 
 /// What to do with a Dolby Vision film. The encoders in use drop the Dolby

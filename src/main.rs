@@ -883,6 +883,50 @@ async fn run() -> Result<()> {
         });
     }
 
+    {
+        let db = db.clone();
+        let config = config.clone();
+        tokio::spawn(async move {
+            const ONE_YEAR: u32 = 365;
+            const AGAIN_AFTER: tokio::time::Duration = tokio::time::Duration::from_secs(30 * 60);
+            let mut minutely = tokio::time::interval(tokio::time::Duration::from_secs(60));
+            let mut last: Option<std::time::Instant> = None;
+            loop {
+                minutely.tick().await;
+                let (wanted, tautulli, libraries) = {
+                    let config = config.read().await;
+                    (
+                        config.transcode.queue_order == config::QueueOrder::UnwatchedFirst,
+                        config.integrations.tautulli.clone(),
+                        config.library_folders(),
+                    )
+                };
+                let Some(tautulli) = tautulli.filter(|_| wanted) else {
+                    last = None;
+                    continue;
+                };
+                if last.is_some_and(|last| last.elapsed() < AGAIN_AFTER) {
+                    continue;
+                }
+                last = Some(std::time::Instant::now());
+                let played = match alchemist::tautulli::played(&tautulli, ONE_YEAR).await {
+                    Ok(played) => played,
+                    Err(err) => {
+                        warn!("Cannot tell what was played lately: {err}");
+                        continue;
+                    }
+                };
+                match db
+                    .note_recently_played(|path| played.includes(&libraries, Path::new(path)))
+                    .await
+                {
+                    Ok(count) => info!("{count} queued file(s) were not played in 12 months"),
+                    Err(err) => error!("Failed to note what was played lately: {err}"),
+                }
+            }
+        });
+    }
+
     let maintenance_db = db.clone();
     let maintenance_config = config.clone();
     tokio::spawn(async move {

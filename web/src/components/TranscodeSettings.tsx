@@ -28,7 +28,7 @@ interface TranscodeSettingsPayload {
         keep_forced_subtitles: boolean;
     };
     lossless_audio?: "opus" | "copy";
-    queue_order?: "added" | "biggest_savings";
+    queue_order?: "added" | "biggest_savings" | "unwatched_first";
     dolby_vision?: "skip" | "hdr10";
 }
 
@@ -375,11 +375,12 @@ export default function TranscodeSettings() {
                     <select
                         id="transcode-queue-order"
                         value={settings.queue_order ?? "added"}
-                        onChange={(e) => setSettings({ ...settings, queue_order: e.target.value === "biggest_savings" ? "biggest_savings" : "added" })}
+                        onChange={(e) => setSettings({ ...settings, queue_order: e.target.value as TranscodeSettingsPayload["queue_order"] })}
                         className={FIELD_CLASS}
                     >
                         <option value="added">The one added first</option>
                         <option value="biggest_savings">The one likely to free the most space</option>
+                        <option value="unwatched_first">What nobody played in the last 12 months (needs Tautulli)</option>
                     </select>
                     <p className="text-[13px] text-helios-slate">Files with a higher priority still go first.</p>
                 </div>

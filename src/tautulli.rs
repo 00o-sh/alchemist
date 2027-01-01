@@ -6,7 +6,8 @@ use crate::config::TautulliConnection;
 use futures::StreamExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -251,6 +252,109 @@ pub async fn playback(connection: &TautulliConnection, days: u32) -> Result<Play
     })
 }
 
+/// A title without what differs between Plex and a folder name: case,
+/// punctuation, accents that were dropped, and a year at the end.
+fn plain_title(title: &str) -> String {
+    let title = title.trim();
+    let title = match title.rsplit_once(" (") {
+        Some((name, year))
+            if year.len() == 5
+                && year.ends_with(')')
+                && year[..4].bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            name
+        }
+        _ => title,
+    };
+    title
+        .replace('&', "and")
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The films and shows that somebody played.
+#[derive(Debug, Default)]
+pub struct Played {
+    titles: HashSet<String>,
+}
+
+impl Played {
+    /// Whether `file` belongs to one of them, by the folder it has in its
+    /// library: "/tv/Friends (1994)/Season 01/…" is Friends.
+    pub fn includes(&self, libraries: &[PathBuf], file: &Path) -> bool {
+        let inside = libraries
+            .iter()
+            .filter_map(|library| file.strip_prefix(library).ok())
+            .min_by_key(|inside| inside.as_os_str().len())
+            .unwrap_or(file);
+        let mut parts = inside.components();
+        let Some(first) = parts.next() else {
+            return false;
+        };
+        let first = Path::new(first.as_os_str());
+        // A film right in the library folder goes by its own name.
+        let name = if parts.next().is_some() {
+            first.file_name()
+        } else {
+            first.file_stem()
+        };
+        name.is_some_and(|name| self.titles.contains(&plain_title(&name.to_string_lossy())))
+    }
+}
+
+/// What was played in the last `days` days.
+pub async fn played(connection: &TautulliConnection, days: u32) -> Result<Played, String> {
+    const PAGE: usize = 1_000;
+
+    #[derive(serde::Deserialize)]
+    struct Row {
+        #[serde(default, deserialize_with = "text")]
+        title: String,
+        /// The show of an episode.
+        #[serde(default, deserialize_with = "text")]
+        grandparent_title: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Rows {
+        #[serde(default)]
+        data: Vec<Row>,
+    }
+
+    let after = chrono::Local::now() - chrono::Duration::days(i64::from(days));
+    let mut played = Played::default();
+    let mut start = 0;
+    loop {
+        let rows: Rows = ask(
+            connection,
+            "get_history",
+            &[
+                ("grouping", "0".to_string()),
+                ("after", after.format("%Y-%m-%d").to_string()),
+                ("order_column", "date".to_string()),
+                ("order_dir", "desc".to_string()),
+                ("start", start.to_string()),
+                ("length", PAGE.to_string()),
+            ],
+        )
+        .await?;
+        let count = rows.data.len();
+        played.titles.extend(rows.data.into_iter().map(|row| {
+            plain_title(if row.grandparent_title.is_empty() {
+                &row.title
+            } else {
+                &row.grandparent_title
+            })
+        }));
+        played.titles.remove("");
+        if count < PAGE {
+            return Ok(played);
+        }
+        start += count;
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -272,11 +376,13 @@ pub(crate) mod tests {
                     "data": [
                         {"row_id": 3, "started": 300, "full_title": "Nope", "friendly_name": "Eli",
                          "player": "Living Room", "platform": "tvOS", "media_type": "movie",
-                         "percent_complete": 90, "transcode_decision": "direct play"},
+                         "percent_complete": 90, "transcode_decision": "direct play",
+                         "title": "Nope", "grandparent_title": ""},
                         {"row_id": "2", "started": 200, "full_title": "Inception", "friendly_name": null,
                          "player": "Phone", "platform": "iOS", "transcode_decision": "transcode"},
                         {"row_id": 1, "started": 100, "full_title": "Old film",
-                         "player": "Living Room", "platform": "tvOS"},
+                         "player": "Living Room", "platform": "tvOS",
+                         "title": "The One with the Cake", "grandparent_title": "Friends"},
                     ],
                 }),
                 (Some("SECRETKEY"), Some("get_stream_data"), Some("3")) => {
@@ -328,6 +434,29 @@ pub(crate) mod tests {
         assert_eq!(playback.transcodes.len(), 1);
         assert_eq!(playback.transcodes[0].title, "Inception");
         assert_eq!(playback.transcodes[0].quality_profile, "4 Mbps 720p");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn played_titles_are_found_by_their_folder() -> anyhow::Result<()> {
+        let played = played(&tautulli().await?, 365)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let libraries = [PathBuf::from("/tv"), PathBuf::from("/movies")];
+        let includes = |path: &str| played.includes(&libraries, Path::new(path));
+        assert!(includes(
+            "/tv/Friends (1994)/Season 01/Friends - S01E01.mkv"
+        ));
+        assert!(includes(
+            "/movies/Nope (2022)/Nope (2022) (Remux-2160p).mkv"
+        ));
+        assert!(includes("/movies/Nope (2022).mkv"));
+        assert!(!includes("/tv/Stargate SG-1/Season 01/Friends.mkv"));
+        assert_eq!(
+            plain_title("Mission: Impossible – Fallout"),
+            plain_title("Mission Impossible - Fallout (2018)")
+        );
+        assert_eq!(plain_title("The Office (US)"), "theofficeus");
         Ok(())
     }
 
