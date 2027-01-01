@@ -43,7 +43,7 @@ manual update guidance instead.
 | `size_reduction_threshold` | float | `0.3` | Minimum predicted size reduction required before a transcode is worth doing |
 | `min_bpp_threshold` | float | `0.1` | Minimum bits-per-pixel threshold used by the planner to decide whether a file is already efficiently compressed |
 | `min_file_size_mb` | int | `50` | Skip files smaller than this size |
-| `concurrent_jobs` | int | `1` | Files encoded at the same time, before engine-mode overrides. Others get ready meanwhile, and encoded files are joined, checked and saved without holding up the next encode. In `balanced` mode, one file per disk at a time |
+| `concurrent_jobs` | int | `1` | Files encoded at the same time (64 at most), before engine-mode overrides. Others get ready meanwhile, and encoded files are joined, checked and saved without holding up the next encode. In `balanced` mode, one file per disk at a time |
 | `threads` | int | `0` | CPU thread count per job; `0` means automatic |
 | `quality_profile` | string | `"balanced"` | Quality/speed tradeoff preset |
 | `output_codec` | string | `"av1"` | Target codec: `av1`, `hevc`, or `h264` |
@@ -91,7 +91,7 @@ manual update guidance instead.
 
 | Field | Type | Default | Description |
 |------|------|---------|-------------|
-| `enabled` | bool | `false` | Master switch for notifications |
+| `enabled` | bool | `false` | Whether the old `webhook_url` and `discord_webhook` settings send anything. Each entry in `targets` has its own `enabled` |
 | `allow_local_notifications` | bool | `false` | Allow notification targets to point at local/private network addresses. Off by default for SSRF safety |
 | `daily_summary_time_local` | string | `"09:00"` | Global local-time send window for daily summary notifications |
 | `quiet_hours_enabled` | bool | `false` | Suppress non-critical notifications inside the configured local-time quiet-hours window |

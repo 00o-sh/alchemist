@@ -1521,7 +1521,7 @@ impl Config {
         let content = toml::to_string_pretty(&config)?;
 
         let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, &content)?;
+        write_private(&tmp, &content)?;
 
         // Atomic rename: if this fails, the original config is still intact.
         if let Err(e) = std::fs::rename(&tmp, path) {
@@ -1687,6 +1687,21 @@ fn schedule_time_minutes(value: &str) -> Result<u32> {
         anyhow::bail!("schedule time must be HH:MM");
     }
     Ok(hour * 60 + minute)
+}
+
+/// Writes a file that only the owner can read: the config holds API keys.
+fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    // The mode only counts for a new file.
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(content.as_bytes())
 }
 
 #[cfg(test)]
@@ -1913,5 +1928,21 @@ mod tests {
         };
 
         assert!(!config.system.start_paused);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_read_a_saved_config() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("alchemist_mode_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("config.toml");
+        // Left behind by an older version.
+        std::fs::write(path.with_extension("toml.tmp"), "old")?;
+        Config::default().save(&path)?;
+        let mode = std::fs::metadata(&path)?.permissions().mode();
+        std::fs::remove_dir_all(dir)?;
+        assert_eq!(mode & 0o777, 0o600);
+        Ok(())
     }
 }

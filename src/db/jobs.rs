@@ -1821,11 +1821,11 @@ impl Db {
         Ok(())
     }
 
-    /// Notes which queued files belong to something that was played lately.
-    /// Returns how many are not.
+    /// Notes which queued files belong to something that was played lately, when
+    /// that can be told. Returns how many are not.
     pub async fn note_recently_played(
         &self,
-        played: impl Fn(&str) -> Option<Watched>,
+        played: impl Fn(&str) -> Option<Option<Watched>>,
     ) -> Result<usize> {
         let queued: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
             "SELECT id, input_path, recently_played FROM jobs
@@ -1836,9 +1836,9 @@ impl Db {
         let mut unwatched = 0;
         let mut changed = Vec::new();
         for (id, path, before) in queued {
-            let played = played(&path).map_or(0, |watched| watched as i64);
-            unwatched += usize::from(played == 0);
-            if before != Some(played) {
+            let played = played(&path).map(|by| by.map_or(0, |watched| watched as i64));
+            unwatched += usize::from(played == Some(0));
+            if before != played {
                 changed.push((id, played));
             }
         }
@@ -2516,7 +2516,7 @@ mod tests {
         assert_eq!(next, Some(ids[0]));
 
         let unwatched = db
-            .note_recently_played(|path| path.starts_with("friends").then_some(Watched::Show))
+            .note_recently_played(|path| Some(path.starts_with("friends").then_some(Watched::Show)))
             .await?;
         assert_eq!(unwatched, 2);
         let mut claimed = Vec::new();
@@ -2558,10 +2558,12 @@ mod tests {
         assert!(db.get_next_job(leave).await?.is_none());
         assert!(db.claim_next_job_with_mode(mode, leave).await?.is_none());
 
-        db.note_recently_played(|path| match path {
-            "friends.mkv" => Some(Watched::Show),
-            "nope.mkv" => Some(Watched::Movie),
-            _ => None,
+        db.note_recently_played(|path| {
+            Some(match path {
+                "friends.mkv" => Some(Watched::Show),
+                "nope.mkv" => Some(Watched::Movie),
+                _ => None,
+            })
         })
         .await?;
         assert_eq!(db.get_queue_position(ids[0], leave).await?, None);
@@ -3603,6 +3605,29 @@ mod tests {
         db.update_job_status(id, JobState::Failed).await?;
         db.requeue_unchanged(&seen).await?;
         assert_eq!(status_of(&db, id).await?, Some(JobState::Queued));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_job_queued_again_does_not_keep_an_old_answer() -> Result<()> {
+        let db = Db::new(":memory:").await?;
+        let job = job_in(&db, "/m/a.mkv", JobState::Queued).await?;
+        let played = async || -> Result<Option<i64>> {
+            Ok(
+                sqlx::query_scalar("SELECT recently_played FROM jobs WHERE id = ?")
+                    .bind(job.id)
+                    .fetch_one(&db.pool)
+                    .await?,
+            )
+        };
+        db.note_recently_played(|_| Some(None)).await?;
+        assert_eq!(played().await?, Some(0));
+        db.update_job_status(job.id, JobState::Completed).await?;
+        db.batch_restart_jobs(&[job.id]).await?;
+        assert_eq!(played().await?, None);
+        // A file that belongs to no library has no answer.
+        assert_eq!(db.note_recently_played(|_| None).await?, 0);
+        assert_eq!(played().await?, None);
         Ok(())
     }
 }

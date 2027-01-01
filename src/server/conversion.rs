@@ -489,6 +489,16 @@ pub(crate) async fn start_conversion_job_handler(
         }
     };
 
+    let extension = match crate::conversion::container_extension(&settings.output_container) {
+        Ok(extension) => extension,
+        Err(err) => {
+            return api_error_response(
+                StatusCode::BAD_REQUEST,
+                "CONVERSION_CONTAINER_INVALID",
+                err.to_string(),
+            );
+        }
+    };
     let output_dir = outputs_root().join(job.id.to_string());
     if let Err(err) = fs::create_dir_all(&output_dir).await {
         return api_error_response(
@@ -497,7 +507,7 @@ pub(crate) async fn start_conversion_job_handler(
             err.to_string(),
         );
     }
-    let output_path = output_dir.join(format!("{file_stem}.{}", settings.output_container));
+    let output_path = output_dir.join(format!("{file_stem}.{extension}"));
     let mtime = match fs::metadata(&input_path).await.and_then(|m| m.modified()) {
         Ok(mtime) => mtime,
         Err(_) => std::time::SystemTime::now(),

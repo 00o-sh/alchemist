@@ -886,6 +886,13 @@ async fn run() -> Result<()> {
     {
         let db = db.clone();
         let config = config.clone();
+        let rule = config.read().await.transcode.queue_rule();
+        // What was noted before the restart may be old by now.
+        if (rule.leave_watched_shows || rule.leave_watched_movies)
+            && let Err(err) = db.forget_recently_played().await
+        {
+            error!("Failed to forget what was played: {err}");
+        }
         tokio::spawn(async move {
             use tokio::time::{Duration, Instant};
             const ONE_YEAR: u32 = 365;
@@ -905,6 +912,9 @@ async fn run() -> Result<()> {
                         config.library_folders(),
                     )
                 };
+                // Files are queued under the real path of a linked folder.
+                let real = libraries.iter().filter_map(|path| path.canonicalize().ok());
+                let libraries: Vec<PathBuf> = real.chain(libraries.iter().cloned()).collect();
                 let Some(tautulli) = tautulli.filter(|_| wanted) else {
                     played = None;
                     ask_at = Instant::now();
@@ -1132,6 +1142,8 @@ async fn run() -> Result<()> {
         let config_watch_path = config_path.clone();
         let db_for_config = db.clone();
         let event_channels_for_config = event_channels.clone();
+        let config_update_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let config_update_lock_for_config = config_update_lock.clone();
 
         // Channel for file events
         let (tx_notify, mut rx_notify) = tokio::sync::mpsc::unbounded_channel();
@@ -1168,7 +1180,10 @@ async fn run() -> Result<()> {
                                 info!("Config file changed ({:?}). Reloading...", &event.kind);
                                 tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-                                match apply_reloaded_config(
+                                // Not between the steps of a change in the web UI,
+                                // or the older of the two would win.
+                                let changing = config_update_lock_for_config.lock().await;
+                                let applied = apply_reloaded_config(
                                     &db_for_config,
                                     config_watch_path.as_path(),
                                     &config_watcher_arc,
@@ -1177,8 +1192,9 @@ async fn run() -> Result<()> {
                                     &hardware_probe_log_for_config,
                                     &event_channels_for_config,
                                 )
-                                .await
-                                {
+                                .await;
+                                drop(changing);
+                                match applied {
                                     Ok(detected_hardware) => {
                                         info!("Configuration reloaded successfully.");
                                         info!(
@@ -1225,6 +1241,7 @@ async fn run() -> Result<()> {
             library_intelligence_cache,
             library_health_scan_in_progress,
             update_install_in_progress,
+            config_update_lock,
         })
         .await;
 

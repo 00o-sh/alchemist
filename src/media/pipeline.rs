@@ -2439,7 +2439,12 @@ fn chapter_preservation_warning(source_chapters: u32, output_chapters: u32) -> O
 /// (av1_vaapi segfaults), so the job failed after every retry. A short tail is
 /// folded into the segment before it instead.
 fn resume_segment_bounds(total_duration_secs: f64, segment_length_secs: f64) -> Vec<(f64, f64)> {
+    // A week of film is a wrong duration. Its parts would fill the memory.
+    const MOST: i64 = 1_000;
     let mut count = (total_duration_secs / segment_length_secs).ceil() as i64;
+    if count > MOST {
+        return vec![(0.0, total_duration_secs)];
+    }
     if count > 1 {
         let tail_secs = total_duration_secs - (count - 1) as f64 * segment_length_secs;
         if tail_secs < MIN_RESUME_TAIL_SECS.min(segment_length_secs / 2.0) {
@@ -8273,5 +8278,13 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(temp_root);
         Ok(())
+    }
+
+    #[test]
+    fn a_wrong_duration_does_not_plan_endless_parts() {
+        for secs in [1e9, f64::MAX, f64::INFINITY] {
+            assert_eq!(resume_segment_bounds(secs, 600.0), [(0.0, secs)], "{secs}");
+        }
+        assert_eq!(resume_segment_bounds(36_000.0, 600.0).len(), 60);
     }
 }

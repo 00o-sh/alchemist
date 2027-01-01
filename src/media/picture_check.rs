@@ -227,8 +227,9 @@ fn clip_starts(duration_secs: f64, segment_secs: f64) -> Vec<f64> {
     let count = ((duration_secs / 30.0) as usize).clamp(1, CLIPS);
     let clip = CLIP_SECS.min(duration_secs / 2.0);
     let shortest_part = clip + 1.0 + 2.0 * JOIN_MARGIN_SECS;
-    if segment_secs >= 2.0 * shortest_part && duration_secs > CLIPS as f64 * segment_secs {
-        let parts = (duration_secs / segment_secs).ceil() as usize;
+    let parts = (duration_secs / segment_secs).ceil() as usize;
+    // More parts than that come from a wrong duration.
+    if segment_secs >= 2.0 * shortest_part && (CLIPS + 1..=1_000).contains(&parts) {
         return (0..parts)
             .map(|part| part as f64 * segment_secs)
             .map(|start| (start, segment_secs.min(duration_secs - start)))
@@ -352,7 +353,7 @@ pub async fn audio_problem(
         let line = log.lines().next().unwrap_or("unknown error").trim();
         return Some(format!("its audio does not decode: {line}"));
     }
-    let decoded_secs = decoded_seconds(&String::from_utf8_lossy(&output.stdout))?;
+    let decoded_secs = decoded_seconds(&String::from_utf8_lossy(&output.stdout)).unwrap_or(0.0);
     let gap_secs = AUDIO_END_GAP_SECS.min(duration_secs / 4.0);
     if decoded_secs + gap_secs >= duration_secs {
         return None;
@@ -659,5 +660,11 @@ mod tests {
         assert_eq!(same, None);
         assert!(lost.is_some_and(|problem| problem.contains("ends at 60 s")));
         Ok(())
+    }
+
+    #[test]
+    fn a_wrong_duration_does_not_plan_endless_clips() {
+        assert!(clip_starts(1e9, 600.0).len() <= CLIPS);
+        assert_eq!(clip_starts(36_000.0, 600.0).len(), 60);
     }
 }
