@@ -177,7 +177,7 @@ title, and tells them when it has replaced a file.
 | `api_key` | string | none | API key, masked when read back |
 | `remote_root` | string | optional | The library folder as Radarr or Sonarr sees it, when that differs |
 | `local_root` | string | optional | The same folder as Alchemist sees it |
-| `rename_files` | bool | `false` | After a conversion, have the new file renamed after the naming scheme there. Without it, a name with the codec in it keeps the old codec |
+| `rename_files` | bool | `false` | After a conversion, have the new file renamed after the naming scheme there. Without it, a name with the codec in it keeps the old codec. The quality (such as Remux-2160p) and the edition stay those of the original either way |
 
 ## `[mcp]`
 

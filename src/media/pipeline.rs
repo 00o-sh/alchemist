@@ -4151,17 +4151,18 @@ impl Pipeline {
         self.verify_chapter_preservation(job_id, context.metadata, context.output_path)
             .await;
 
+        let integrations = self.config.read().await.integrations.clone();
+        let original = crate::integrations::file_details(&integrations, input_path).await;
         self.remove_original(job_id, input_path, &context, picture_unconfirmed, &steps)
             .await;
 
         // Let Radarr/Sonarr pick up the new file (best effort, off the job path).
-        let integrations = self.config.read().await.integrations.clone();
         if integrations.radarr.is_some() || integrations.sonarr.is_some() {
             let path = context.output_path.to_path_buf();
             let db = self.db.clone();
             tokio::spawn(async move {
                 if let Some(renamed) =
-                    crate::integrations::after_replacement(&integrations, &path).await
+                    crate::integrations::after_replacement(&integrations, &path, original).await
                     && let Err(err) = db.set_job_output_path(job_id, &renamed).await
                 {
                     tracing::warn!(job_id, "Failed to note the new file name: {err}");

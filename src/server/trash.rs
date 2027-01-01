@@ -45,12 +45,20 @@ pub(crate) async fn restore_trash_handler(
             *state.config.write().await = next_config;
         }
     }
+    // The file that gives way carries the details of the original.
+    let integrations = state.config.read().await.integrations.clone();
+    let details = match state.db.get_job_by_id(item.job_id).await {
+        Ok(Some(job)) => {
+            let path = std::path::PathBuf::from(job.output_path);
+            crate::integrations::file_details(&integrations, &path).await
+        }
+        _ => None,
+    };
     match trash::restore(&state.db, id, chrono::Utc::now().timestamp()).await {
         Ok(restored) => {
-            let integrations = state.config.read().await.integrations.clone();
             let path = restored.path.clone();
             tokio::spawn(async move {
-                crate::integrations::after_replacement(&integrations, &path).await;
+                crate::integrations::after_replacement(&integrations, &path, details).await;
             });
             axum::Json(serde_json::json!({
                 "path": restored.path,
