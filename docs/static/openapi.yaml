@@ -508,6 +508,38 @@ paths:
           $ref: "#/components/responses/Accepted"
         default:
           $ref: "#/components/responses/Problem"
+  /api/v1/trash:
+    get:
+      summary: List replaced originals that wait to be deleted
+      responses:
+        "200":
+          description: Files in the trash, the next one to go first
+        default:
+          $ref: "#/components/responses/Problem"
+  /api/v1/trash/{id}:
+    delete:
+      summary: Delete one file in the trash for good
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "204":
+          description: Deleted
+        default:
+          $ref: "#/components/responses/Problem"
+  /api/v1/trash/{id}/restore:
+    post:
+      summary: Put a file from the trash back
+      description: |
+        An original trades places with its conversion, which goes to the trash,
+        and is put on the exclude list so that it is not converted again. Fails
+        when there is a file in its place.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Where the file is now, and the conversion it replaced
+        default:
+          $ref: "#/components/responses/Problem"
   /api/v1/library/intelligence:
     get:
       summary: Get library intelligence summary

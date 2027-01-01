@@ -10,3 +10,4 @@ pub mod planner;
 pub mod processor;
 pub mod scanner;
 pub mod stages;
+pub mod trash;

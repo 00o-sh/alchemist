@@ -4212,9 +4212,7 @@ impl Pipeline {
             }
             match std::fs::metadata(context.output_path) {
                 Ok(m) if m.len() > 0 => {
-                    if let Err(e) = std::fs::remove_file(input_path) {
-                        tracing::warn!("Failed to delete source {:?}: {}", input_path, e);
-                    }
+                    self.discard_original(job_id, input_path).await;
                 }
                 Ok(_) => {
                     tracing::error!(
@@ -4232,6 +4230,28 @@ impl Pipeline {
                     );
                 }
             }
+        }
+    }
+
+    /// Moves the original to the trash, or deletes it when none is kept. If the
+    /// move fails, the original stays where it is.
+    async fn discard_original(&self, job_id: i64, original: &Path) {
+        let (days, libraries) = {
+            let config = self.config.read().await;
+            (config.files.trash_days, config.library_folders())
+        };
+        let result = if days == 0 {
+            std::fs::remove_file(original).map_err(Into::into)
+        } else {
+            let now = chrono::Utc::now().timestamp();
+            crate::media::trash::put(&self.db, &libraries, original, job_id, days, now)
+                .await
+                .map(|_| ())
+        };
+        if let Err(err) = result {
+            let message = format!("The original could not be removed and stays: {err}");
+            tracing::warn!(job_id, "{message}");
+            self.record_job_log(job_id, "warn", &message).await;
         }
     }
 
@@ -6451,6 +6471,27 @@ mod tests {
         set_test_resume_segment_length(None);
         drop(pipeline);
         drop(db);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_original_goes_to_the_trash_when_one_is_kept() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("alchemist_keep_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root)?;
+        let db = Arc::new(Db::new(root.join("test.db").to_string_lossy().as_ref()).await?);
+        let pipeline = test_pipeline(db.clone(), false);
+        pipeline.config.write().await.scanner.directories =
+            vec![root.to_string_lossy().into_owned()];
+        for (days, trashed) in [(0, 0), (7, 1)] {
+            let original = root.join("film.mkv");
+            std::fs::write(&original, "film")?;
+            pipeline.config.write().await.files.trash_days = days;
+            pipeline.discard_original(1, &original).await;
+            assert!(!original.exists());
+            assert_eq!(db.list_trash().await?.len(), trashed, "{days} days");
+        }
+        drop(pipeline);
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }

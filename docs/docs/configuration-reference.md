@@ -118,6 +118,7 @@ guardrail holds jobs (see `min_free_space_gb`).
 | Field | Type | Default | Description |
 |------|------|---------|-------------|
 | `delete_source` | bool | `false` | Delete the original file after a verified successful transcode |
+| `trash_days` | int | `0` | With `delete_source` on, keep each original this many days in a hidden `.alchemist-trash` folder of its library first. `0` deletes it at once. The space is free only after that time |
 | `output_extension` | string | `"mkv"` | Output file extension |
 | `output_suffix` | string | `"-alchemist"` | Suffix added to the output filename |
 | `replace_strategy` | string | `"keep"` | Replace behavior for output collisions |

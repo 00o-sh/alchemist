@@ -1322,6 +1322,7 @@ pub(crate) async fn get_file_settings_handler(
         "output_suffix": config.files.output_suffix,
         "replace_strategy": config.files.replace_strategy,
         "output_root": config.files.output_root,
+        "trash_days": config.files.trash_days,
     }))
     .into_response()
 }
@@ -1334,6 +1335,9 @@ pub(crate) struct UpdateFileSettingsPayload {
     replace_strategy: String,
     #[serde(default)]
     output_root: Option<String>,
+    /// Left as it is when omitted.
+    #[serde(default)]
+    trash_days: Option<u32>,
 }
 
 pub(crate) async fn update_file_settings_handler(
@@ -1363,6 +1367,10 @@ pub(crate) async fn update_file_settings_handler(
     next_config.files.output_suffix = payload.output_suffix.clone();
     next_config.files.replace_strategy = payload.replace_strategy.clone();
     next_config.files.output_root = output_root.clone();
+    if let Some(trash_days) = payload.trash_days {
+        next_config.files.trash_days = trash_days;
+    }
+    let trash_days = next_config.files.trash_days;
 
     if let Err(e) = next_config.validate() {
         return api_error_response(
@@ -1385,6 +1393,7 @@ pub(crate) async fn update_file_settings_handler(
         "output_suffix": payload.output_suffix,
         "replace_strategy": payload.replace_strategy,
         "output_root": output_root,
+        "trash_days": trash_days,
     }))
     .into_response()
 }

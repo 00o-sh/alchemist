@@ -44,6 +44,43 @@ test.beforeEach(async ({ page }) => {
   await mockEngineStatus(page);
 });
 
+test("an original can be restored from the trash", async ({ page }) => {
+  const restored: string[] = [];
+  let items = [
+    {
+      id: 7,
+      original_path: "/films/Film (2001)/Film (2001) 2160p.mkv",
+      kind: "original",
+      size_bytes: 80_000_000_000,
+      delete_after: 1_893_456_000,
+    },
+  ];
+  await page.route("**/api/settings/files", async (route) => {
+    await fulfillJson(route, 200, {
+      delete_source: true,
+      output_extension: "mkv",
+      output_suffix: "-alchemist",
+      replace_strategy: "keep",
+      output_root: null,
+      trash_days: 7,
+    });
+  });
+  await page.route("**/api/trash", async (route) => fulfillJson(route, 200, items));
+  await page.route("**/api/trash/7/restore", async (route) => {
+    restored.push(route.request().method());
+    items = [];
+    await fulfillJson(route, 200, { path: "/films", replaced: null });
+  });
+
+  await page.goto("/settings?tab=files");
+
+  await expect(page.getByLabel("Keep originals in the trash")).toHaveValue("7");
+  await expect(page.getByText("Film (2001) 2160p.mkv")).toBeVisible();
+  await page.getByRole("button", { name: "Restore" }).click();
+  await expect(page.getByText("The trash is empty.")).toBeVisible();
+  expect(restored).toEqual(["POST"]);
+});
+
 test("file settings impact panel summarizes staged changes", async ({ page }) => {
   await page.route("**/api/settings/files", async (route) => {
     if (route.request().method() === "GET") {

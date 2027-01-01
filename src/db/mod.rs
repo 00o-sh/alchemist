@@ -8,10 +8,12 @@ mod stats;
 mod steps;
 mod system;
 pub use system::LOG_MAX_ROWS;
+pub mod trash;
 mod types;
 
 pub use events::*;
 pub use steps::*;
+pub use trash::TrashItem;
 pub use types::*;
 
 use crate::error::{AlchemistError, Result};

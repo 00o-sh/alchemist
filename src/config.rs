@@ -912,6 +912,10 @@ pub struct FileSettingsConfig {
     /// a busy hard drive means extra seeking and three extra passes per file.
     #[serde(default)]
     pub scratch_dir: Option<String>,
+    /// With `delete_source` on: how many days an original waits in the trash
+    /// folder of its library. 0 deletes it at once.
+    #[serde(default)]
+    pub trash_days: u32,
 }
 
 impl Default for FileSettingsConfig {
@@ -923,6 +927,7 @@ impl Default for FileSettingsConfig {
             replace_strategy: "keep".to_string(),
             output_root: None,
             scratch_dir: None,
+            trash_days: 0,
         }
     }
 }
@@ -1269,6 +1274,16 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The folders of the library, from both lists.
+    pub fn library_folders(&self) -> Vec<std::path::PathBuf> {
+        self.scanner
+            .directories
+            .iter()
+            .chain(self.scanner.extra_watch_dirs.iter().map(|dir| &dir.path))
+            .map(std::path::PathBuf::from)
+            .collect()
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());

@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { apiAction, apiJson, isApiError } from "../lib/api";
 import { showToast } from "../lib/toast";
 import Button from "./ui/Button";
+import TrashList from "./TrashList";
 
 interface FileSettings {
     delete_source: boolean;
@@ -9,6 +10,7 @@ interface FileSettings {
     output_suffix: string;
     replace_strategy: string;
     output_root: string | null;
+    trash_days?: number;
 }
 
 export default function FileSettings() {
@@ -154,10 +156,31 @@ export default function FileSettings() {
                             <span>
                                 <span className="block text-sm font-medium text-helios-ink">Delete source file after success</span>
                                 <span className="mt-0.5 block text-[13px] text-status-error">
-                                    The original is removed for good once the output passes its checks. This cannot be undone.
+                                    {(settings.trash_days ?? 0) > 0
+                                        ? `The original moves to the trash once the output passes its checks, and is removed for good ${settings.trash_days} day(s) later.`
+                                        : "The original is removed for good once the output passes its checks. This cannot be undone."}
                                 </span>
                             </span>
                         </label>
+                        {settings.delete_source && (
+                            <div className="space-y-1.5">
+                                <label htmlFor="files-trash-days" className="block text-sm text-helios-slate">
+                                    Keep originals in the trash for this many days
+                                </label>
+                                <input
+                                    id="files-trash-days"
+                                    type="number"
+                                    min={0}
+                                    max={365}
+                                    value={settings.trash_days ?? 0}
+                                    onChange={e => setSettings({ ...settings, trash_days: Math.min(365, Math.max(0, Math.trunc(Number(e.target.value) || 0))) })}
+                                    className={`${fieldClass} sm:max-w-32`}
+                                />
+                                <p className="text-[13px] text-helios-slate">
+                                    0 deletes them at once. Their space is free only after that time.
+                                </p>
+                            </div>
+                        )}
                     </section>
 
                     <section aria-labelledby="file-settings-impact-title" className="space-y-2">
@@ -176,6 +199,8 @@ export default function FileSettings() {
                             {saving ? "Saving..." : "Save settings"}
                         </Button>
                     </div>
+
+                    <TrashList />
                 </>
             )}
         </div>
