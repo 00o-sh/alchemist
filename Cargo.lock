@@ -132,9 +132,9 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.105"
+version = "1.0.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+checksum = "a5b13bfb3f64e9155c470b8d0b16e1dd2d18bb800d6733af3e0eb9815c32edc2"
 
 [[package]]
 name = "argon2"
@@ -150,9 +150,9 @@ dependencies = [
 
 [[package]]
 name = "async-compression"
-version = "0.4.58"
+version = "0.4.59"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab8bb4a269271cc11658dd28c8f9910cac0fa23f57ac65c7bd256187850cea2e"
+checksum = "4f0f3facaaded2aa2a9b2104d6388578cfbe90fffe50f3f1f618ffdb1b5af800"
 dependencies = [
  "compression-codecs",
  "compression-core",
@@ -454,9 +454,9 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "compression-codecs"
-version = "0.4.52"
+version = "0.4.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ba363fec45cbd5944413bb1d1db2672c881e72b75a0a05961ed721a855bce97"
+checksum = "b6058d95b7d2e3a35ad97e6a57499a84238d4c53d5f33a57ef5eb14e53a68ccb"
 dependencies = [
  "compression-core",
  "flate2",
@@ -843,7 +843,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2041,7 +2041,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2319,7 +2319,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2906,18 +2906,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.30"
+version = "2.0.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e72bd5725cd8a3a56d81a92de131c7ee547b4197a9936e3002faa58f2ab4fbf9"
+checksum = "57fbff919f794f6ba95147b59dae8081ef492bc1074df2c8b37ce353e448a76c"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.30"
+version = "2.0.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ae202eebd806adbad2b4f062a93543f8994f95f6fb710b3a6a57b4b1a3f6b38"
+checksum = "297f3dfdf5dc109245ee931890ac18b1c6f7402c64f9d30f011c9130f85afe1e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3513,7 +3513,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
