@@ -72,6 +72,9 @@ manual update guidance instead.
 | `allow_cpu_fallback` | bool | `true` | Allow fallback to CPU when no supported GPU path succeeds |
 | `cpu_preset` | string | `"medium"` | CPU encoder speed/quality preset |
 | `allow_cpu_encoding` | bool | `true` | Allow software encoding at all |
+| `cpu_lane_jobs` | int | `0` | Films encoded on the processor while the GPU works through its own. The settings page goes up to 8. Needs `allow_cpu_encoding` |
+| `cpu_lane_preset` | int | `8` | SVT-AV1 preset for those films; lower is slower and smaller |
+| `cpu_lane_crf` | int | optional | CRF for those films. Unset follows the quality profile |
 
 ## `[scanner]`
 

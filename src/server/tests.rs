@@ -3482,6 +3482,44 @@ async fn hardware_settings_get_exposes_configured_device_path()
 }
 
 #[tokio::test]
+async fn the_processor_lane_is_set_only_when_sent()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let (state, app, config_path, db_path) = build_test_app(false, 8, |config| {
+        config.hardware.preferred_vendor = Some("cpu".to_string());
+    })
+    .await?;
+    let token = create_session(state.db.as_ref()).await?;
+    let save = async |body: serde_json::Value| {
+        app.clone()
+            .oneshot(auth_json_request(
+                Method::POST,
+                "/api/settings/hardware",
+                &token,
+                body,
+            ))
+            .await
+            .map(|response| response.status())
+    };
+    let older = json!({
+        "allow_cpu_fallback": true,
+        "allow_cpu_encoding": true,
+        "cpu_preset": "medium",
+        "preferred_vendor": "cpu",
+    });
+    let mut with_lane = older.clone();
+    with_lane["cpu_lane_jobs"] = json!(2);
+    for (body, status) in [(with_lane.clone(), 200), (older, 200)] {
+        assert_eq!(save(body).await?.as_u16(), status);
+        assert_eq!(state.config.read().await.hardware.cpu_lane_jobs, 2);
+    }
+    with_lane["cpu_lane_jobs"] = json!(99);
+    assert_eq!(save(with_lane).await?, StatusCode::BAD_REQUEST);
+
+    cleanup_paths(&[config_path, db_path]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn sse_route_emits_lagged_event_and_recovers()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (state, app, config_path, db_path) = build_test_app(false, 1, |_| {}).await?;
