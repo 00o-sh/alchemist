@@ -784,7 +784,26 @@ fn picture_minimums(config: &crate::config::Config) -> (f64, f64) {
     )
 }
 
+/// Size and time of a file, to see whether it is still the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> std::io::Result<Self> {
+        let metadata = std::fs::metadata(path)?;
+        Ok(Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
 struct FinalizeJobContext<'a> {
+    /// The original as it was before it was analyzed.
+    source: FileStamp,
     output_path: &'a Path,
     temp_output_path: &'a Path,
     plan: &'a TranscodePlan,
@@ -2793,6 +2812,14 @@ impl Pipeline {
         }
         self.update_job_progress(job.id, 0.0).await;
 
+        let source = match FileStamp::of(&file_path) {
+            Ok(source) => source,
+            Err(e) => {
+                self.mark_job_failed(job.id, &format!("Probing failed: {e}"))
+                    .await;
+                return Err(JobFailure::MediaCorrupt);
+            }
+        };
         let analyzer = FfmpegAnalyzer;
         let analyze_start = std::time::Instant::now();
         let analysis = match analyzer.analyze_with_cache(&self.db, &file_path).await {
@@ -3245,6 +3272,7 @@ impl Pipeline {
                         job.clone(),
                         &file_path,
                         FinalizeJobContext {
+                            source,
                             execution_result: &result,
                             output_path: &output_path,
                             temp_output_path: &temp_output_path,
@@ -3864,8 +3892,7 @@ impl Pipeline {
         context: FinalizeJobContext<'_>,
     ) -> Result<()> {
         let job_id = job.id;
-        let input_metadata = std::fs::metadata(input_path)?;
-        let input_size = input_metadata.len();
+        let input_size = std::fs::metadata(input_path)?.len();
 
         let output_metadata = std::fs::metadata(context.temp_output_path)?;
         let output_size = output_metadata.len();
@@ -3903,6 +3930,13 @@ impl Pipeline {
             return Err(crate::error::AlchemistError::FFmpeg(
                 "Encoded output is empty (0 bytes)".to_string(),
             ));
+        }
+
+        // Radarr or Sonarr may have put a better file in its place meanwhile.
+        if FileStamp::of(input_path)? != context.source {
+            return Err(crate::error::AlchemistError::Io(std::io::Error::other(
+                "the original was replaced while it was being converted; the conversion of the old one was discarded",
+            )));
         }
 
         // Quality gate: compression-ratio threshold. Opt-out via bypass_quality_gates.
@@ -4209,6 +4243,13 @@ impl Pipeline {
                 );
                 tracing::error!(job_id, "{}", message);
                 self.record_job_log(job_id, "error", &message).await;
+                return;
+            }
+            // The checks above take minutes, so look again right before.
+            if !FileStamp::of(input_path).is_ok_and(|now| now == context.source) {
+                let message = "Source kept: it was replaced while its conversion was being checked";
+                tracing::warn!(job_id, "{message}");
+                self.record_job_log(job_id, "warn", message).await;
                 return;
             }
             match std::fs::metadata(context.output_path) {
@@ -6582,6 +6623,7 @@ mod tests {
                 job,
                 &input,
                 FinalizeJobContext {
+                    source: FileStamp::of(&input)?,
                     execution_result: &result,
                     output_path: &output,
                     temp_output_path: &temp_output,
@@ -7080,6 +7122,84 @@ mod tests {
         Ok(())
     }
 
+    /// An original that Radarr replaced during the encode is a file nobody has
+    /// converted yet.
+    #[tokio::test]
+    async fn a_replaced_original_is_never_deleted() -> anyhow::Result<()> {
+        if !ffmpeg_ready() {
+            return Ok(());
+        }
+        let root = std::env::temp_dir().join(format!("alchemist_swap_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root)?;
+        let input = root.join("film.mkv");
+        let output = root.join("film-alchemist.mkv");
+        make_test_video(2, 8, &input)?;
+        let db = Arc::new(Db::new(root.join("test.db").to_string_lossy().as_ref()).await?);
+        sqlx::query("UPDATE file_settings SET delete_source = 1")
+            .execute(&db.pool)
+            .await?;
+        db.enqueue_job(&input, &output, SystemTime::UNIX_EPOCH)
+            .await?;
+        let job = db
+            .get_job_by_input_path(input.to_string_lossy().as_ref())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing queued job"))?;
+        let job_id = job.id;
+        let temp_output = temp_output_path_for(&output, job_id);
+        make_test_video(2, 30, &temp_output)?;
+        let pipeline = test_pipeline(db.clone(), false);
+        let analysis = FfmpegAnalyzer.analyze(&input).await?;
+        let plan = cpu_h264_plan(30);
+        let result = pipeline
+            .build_execution_result_for_output(job_id, &plan, &temp_output)
+            .await;
+        let now = FileStamp::of(&input)?;
+        let before = FileStamp {
+            size: now.size + 1,
+            ..now
+        };
+        let context = |source| FinalizeJobContext {
+            source,
+            execution_result: &result,
+            output_path: &output,
+            temp_output_path: &temp_output,
+            plan: &plan,
+            bypass_quality_gates: true,
+            encode_secs: 1.0,
+            encode_started_at: chrono::Utc::now(),
+            attempt_number: 1,
+            metadata: &analysis.metadata,
+        };
+        let steps = pipeline.step_reporter(job_id);
+
+        // Replaced during the encode: the conversion is not used.
+        let error = pipeline
+            .finalize_job(job, &input, context(before))
+            .await
+            .err()
+            .map(|err| err.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("was replaced"), "{error}");
+        assert!(input.exists() && !output.exists());
+
+        // Replaced during the last checks: it stays as well.
+        std::fs::copy(&temp_output, &output)?;
+        pipeline
+            .remove_original(job_id, &input, &context(before), None, &steps)
+            .await;
+        assert!(input.exists());
+
+        // Still the same file: it goes.
+        pipeline
+            .remove_original(job_id, &input, &context(now), None, &steps)
+            .await;
+        assert!(!input.exists());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn finalize_job_succeeds_when_encode_attempt_persistence_fails() -> anyhow::Result<()> {
         if !ffmpeg_ready() {
@@ -7235,6 +7355,7 @@ mod tests {
                 job.clone(),
                 &input,
                 FinalizeJobContext {
+                    source: FileStamp::of(&input)?,
                     execution_result: &result,
                     output_path: &output,
                     temp_output_path: &temp_output,
@@ -7558,6 +7679,7 @@ mod tests {
                 job,
                 &input,
                 FinalizeJobContext {
+                    source: FileStamp::of(&input)?,
                     execution_result: &result,
                     output_path: &output,
                     temp_output_path: &temp_output,

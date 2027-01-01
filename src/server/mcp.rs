@@ -12,7 +12,7 @@
 //! come from the server's own origin (DNS-rebinding protection the MCP spec
 //! requires).
 
-use super::middleware::{AuthPrincipal, PrincipalKind, principal_allows};
+use super::middleware::{AuthPrincipal, PrincipalKind, origin_is_same_host, principal_allows};
 use super::{AppState, api_error_response, mcp_api};
 use crate::db::ApiTokenAccessLevel;
 use crate::mcp::{
@@ -23,7 +23,7 @@ use axum::{
     Json,
     body::to_bytes,
     extract::{Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -130,25 +130,6 @@ pub(crate) async fn mcp_get_handler() -> Response {
         .headers_mut()
         .insert(header::ALLOW, HeaderValue::from_static("POST"));
     response
-}
-
-/// A request without `Origin` (any non-browser client) passes. With one, its
-/// host must be the `Host` the request was sent to.
-fn origin_is_same_host(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers.get(header::ORIGIN) else {
-        return true;
-    };
-    let Ok(origin) = origin.to_str() else {
-        return false;
-    };
-    let Some((_, origin_host)) = origin.split_once("://") else {
-        return false;
-    };
-    let origin_host = origin_host.trim_end_matches('/');
-    headers
-        .get(header::HOST)
-        .and_then(|host| host.to_str().ok())
-        .is_some_and(|host| host.eq_ignore_ascii_case(origin_host))
 }
 
 /// The route whose access rules a tool follows.
@@ -772,8 +753,8 @@ pub(super) fn merge_settings(
 mod tests {
     use super::*;
 
-    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
-        let mut map = HeaderMap::new();
+    fn headers(pairs: &[(&'static str, &str)]) -> axum::http::HeaderMap {
+        let mut map = axum::http::HeaderMap::new();
         for (name, value) in pairs {
             if let Ok(value) = HeaderValue::from_str(value) {
                 map.insert(*name, value);

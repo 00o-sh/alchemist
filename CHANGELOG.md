@@ -126,6 +126,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **An original that was replaced meanwhile is kept.** When Radarr or Sonarr
+  put a better file of the same name in place during a conversion, that new
+  file could be deleted as if it were the one that had been converted. The
+  conversion of the old file is now discarded.
+- **Another page cannot use your login.** A page of another app on the same
+  machine could send requests such as "pause" or "delete this job" with the
+  session cookie. They are refused now.
+- A finished part of a film is no longer encoded again because the database was
+  busy for a moment. Scans, batch actions and the other changes that take
+  several steps wait for it as well.
+- `remote_root = "/tv"` of Radarr and Sonarr no longer matches `/tv-4k`.
 - **Radarr and Sonarr keep the quality of a converted film.** They guessed it
   anew from the file name, and a Remux could turn into a WEBDL, which the
   quality profile may want to download again as an upgrade. The quality and the
