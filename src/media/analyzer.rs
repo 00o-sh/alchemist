@@ -743,6 +743,8 @@ impl FfmpegAnalyzer {
 
         if let Some(json) = cached_json {
             match serde_json::from_str::<MediaAnalysis>(&json) {
+                // An older version may have taken the cover for the film.
+                Ok(analysis) if is_picture_codec(&analysis.metadata.codec_name) => {}
                 Ok(analysis) => {
                     tracing::debug!(input_path = %cache_key.input_path, "Media probe cache hit");
                     return Ok(analysis);
@@ -1461,14 +1463,19 @@ fn warning_label(warning: &AnalysisWarning) -> AnalyzerLabel {
     }
 }
 
+/// Codecs that covers are stored in. Motion JPEG is a video too, for example
+/// from a camera, so a track like this is the film when there is no other.
+fn is_picture_codec(codec: &str) -> bool {
+    matches!(codec, "mjpeg" | "png" | "webp" | "bmp" | "gif" | "tiff")
+}
+
 /// Picks the feature video: default-flagged first, then the largest picture,
 /// never cover art. Returns it with its position among the file's video
 /// streams, cover art included, which is the `N` of FFmpeg's `0:v:N`. The
 /// encode maps that stream, so it transcodes the stream analyzed here (P2-57).
 fn select_video_stream(streams: &[Stream]) -> Option<(usize, &Stream)> {
     let mut best: Option<(usize, &Stream)> = None;
-    let mut best_pixels = 0u64;
-    let mut best_is_default = false;
+    let mut best_rank = (false, false, 0u64);
 
     for (video_index, stream) in streams
         .iter()
@@ -1495,13 +1502,14 @@ fn select_video_stream(streams: &[Stream]) -> Option<(usize, &Stream)> {
         let height = stream.height.or(stream.coded_height).unwrap_or(0) as u64;
         let pixels = width.saturating_mul(height);
 
-        if best.is_none()
-            || (is_default && !best_is_default)
-            || (is_default == best_is_default && pixels > best_pixels)
-        {
+        // A cover can also be an ordinary track that is not marked as one, and
+        // even the default one. So anything else goes before a picture.
+        let is_film = !is_picture_codec(stream.codec_name.as_deref().unwrap_or_default());
+        let rank = (is_film, is_default, pixels);
+
+        if best.is_none() || rank > best_rank {
             best = Some((video_index, stream));
-            best_pixels = pixels;
-            best_is_default = is_default;
+            best_rank = rank;
         }
     }
 
@@ -2459,6 +2467,32 @@ mod tests {
 
         let audio_only = vec![stream("audio", "mp3")];
         assert!(select_video_stream(&audio_only).is_none());
+    }
+
+    /// Some films hold their cover as an ordinary video track, without the mark
+    /// for covers and sometimes as the default one.
+    #[test]
+    fn a_cover_stored_as_a_video_track_is_not_the_film() {
+        let track = |codec: &str, width, height, default| {
+            let mut track = stream("video", codec);
+            track.width = Some(width);
+            track.height = Some(height);
+            track.disposition = Some(Disposition {
+                default: Some(default),
+                forced: None,
+                attached_pic: Some(0),
+            });
+            track
+        };
+        let chosen = |streams: &[Stream]| select_video_stream(streams).map(|(index, _)| index);
+        for picture in ["mjpeg", "png", "webp", "bmp"] {
+            let cover = || track(picture, 3000, 3000, 1);
+            let film = || track("hevc", 1920, 1080, 0);
+            assert_eq!(chosen(&[cover(), film()]), Some(1), "{picture}");
+            assert_eq!(chosen(&[film(), cover()]), Some(0), "{picture}");
+        }
+        // A camera that records Motion JPEG is still a video.
+        assert_eq!(chosen(&[track("mjpeg", 640, 480, 0)]), Some(0));
     }
 
     #[test]

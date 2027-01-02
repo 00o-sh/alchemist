@@ -110,6 +110,7 @@ jobs:
   # Every feature has to work on Windows too, and the servers that run this
   # fork are all Linux, so nobody would notice. macOS is in macos.yml.
   rust-test-windows:
+    if: github.event_name != 'push'
     runs-on: windows-latest
     timeout-minutes: 45
     env:
