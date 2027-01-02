@@ -385,7 +385,15 @@ pub fn decision_from_legacy(action: &str, legacy_reason: &str) -> Explanation {
             "dolby_vision",
             "Dolby Vision kept",
             "The film has Dolby Vision, which a conversion would drop, leaving plain HDR10. Alchemist leaves it as it is.".to_string(),
-            Some("To convert these films anyway, set Dolby Vision to \"Convert to HDR10\" in Settings -> Transcoding.".to_string()),
+            Some("To convert these films, set Dolby Vision to \"Keep in AV1\" or \"Convert to HDR10\" in Settings -> Transcoding. Keeping it needs AV1 in an MKV file.".to_string()),
+            legacy_reason,
+        ),
+        "dolby_vision_not_kept" => Explanation::new(
+            ExplanationCategory::Decision,
+            "dolby_vision_not_kept",
+            "Dolby Vision could not be kept",
+            "The film was converted, but its Dolby Vision did not fit the new file, so Alchemist threw the new file away and kept the original. The job log says why.".to_string(),
+            Some("To convert this film without Dolby Vision, set Dolby Vision to \"Convert to HDR10\" in Settings -> Transcoding.".to_string()),
             legacy_reason,
         ),
         "dolby_vision_only" => Explanation::new(

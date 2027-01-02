@@ -31,7 +31,7 @@ interface TranscodeSettingsPayload {
     queue_order?: "added" | "biggest_savings" | "unwatched_first";
     leave_watched_shows?: boolean;
     leave_watched_movies?: boolean;
-    dolby_vision?: "skip" | "hdr10";
+    dolby_vision?: "skip" | "keep" | "hdr10";
 }
 
 const FIELD_CLASS =
@@ -60,8 +60,9 @@ const HDR_OPTIONS: SegmentOption<TranscodeSettingsPayload["hdr_mode"]>[] = [
     { value: "tonemap", label: "Tonemap to SDR", description: "HDR is converted to SDR so it plays on any screen." },
 ];
 
-const DOLBY_VISION_OPTIONS: SegmentOption<"skip" | "hdr10">[] = [
+const DOLBY_VISION_OPTIONS: SegmentOption<"skip" | "keep" | "hdr10">[] = [
     { value: "skip", label: "Leave as is", description: "Films with Dolby Vision are not converted. They are listed under skipped jobs." },
+    { value: "keep", label: "Keep in AV1", description: "Films with Dolby Vision are converted to AV1 (MKV only) and keep it. A player that cannot show Dolby Vision from AV1 shows HDR10. The second picture layer of some Blu-rays is not kept." },
     { value: "hdr10", label: "Convert to HDR10", description: "Films with Dolby Vision are converted and keep only their HDR10 picture. Those without one are still left alone." },
 ];
 

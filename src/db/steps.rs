@@ -16,6 +16,7 @@ pub enum StepName {
     WaitingToFinish,
     Joining,
     Copying,
+    KeepingDolbyVision,
     CheckingPicture,
     Saving,
     CheckingSound,

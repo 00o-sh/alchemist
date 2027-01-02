@@ -314,8 +314,10 @@ fn should_reload_config_for_event(event: &notify::Event, config_path: &Path) -> 
     )
 }
 
-fn orphaned_temp_output_path(output_path: &str, job_id: i64) -> PathBuf {
-    PathBuf::from(format!("{output_path}.alchemist.{job_id}.tmp"))
+fn orphaned_temp_output_paths(output_path: &str, job_id: i64) -> [PathBuf; 2] {
+    let temp = format!("{output_path}.alchemist.{job_id}.tmp");
+    let dolby = format!("{temp}{}", alchemist::media::pipeline::DOLBY_VISION_SUFFIX);
+    [temp.into(), dolby.into()]
 }
 
 fn load_startup_config(
@@ -588,15 +590,18 @@ async fn run() -> Result<()> {
                     if has_resume_session {
                         continue;
                     }
-                    let temp_path = orphaned_temp_output_path(&job.output_path, job.id);
-                    if std::fs::metadata(&temp_path).is_ok() {
-                        match std::fs::remove_file(&temp_path) {
-                            Ok(_) => warn!("Removed orphaned temp file: {}", temp_path.display()),
-                            Err(err) => error!(
-                                "Failed to remove orphaned temp file {}: {}",
-                                temp_path.display(),
-                                err
-                            ),
+                    for temp_path in orphaned_temp_output_paths(&job.output_path, job.id) {
+                        if std::fs::metadata(&temp_path).is_ok() {
+                            match std::fs::remove_file(&temp_path) {
+                                Ok(_) => {
+                                    warn!("Removed orphaned temp file: {}", temp_path.display())
+                                }
+                                Err(err) => error!(
+                                    "Failed to remove orphaned temp file {}: {}",
+                                    temp_path.display(),
+                                    err
+                                ),
+                            }
                         }
                     }
                 }
@@ -610,20 +615,21 @@ async fn run() -> Result<()> {
         match db.get_jobs_by_status(db::JobState::Cancelled).await {
             Ok(cancelled_jobs) => {
                 for job in cancelled_jobs {
-                    let temp_path = orphaned_temp_output_path(&job.output_path, job.id);
-                    if std::fs::metadata(&temp_path).is_ok() {
-                        match std::fs::remove_file(&temp_path) {
-                            Ok(_) => warn!(
-                                "Removed orphaned temp file \
+                    for temp_path in orphaned_temp_output_paths(&job.output_path, job.id) {
+                        if std::fs::metadata(&temp_path).is_ok() {
+                            match std::fs::remove_file(&temp_path) {
+                                Ok(_) => warn!(
+                                    "Removed orphaned temp file \
                              from cancelled job: {}",
-                                temp_path.display()
-                            ),
-                            Err(err) => error!(
-                                "Failed to remove cancelled \
+                                    temp_path.display()
+                                ),
+                                Err(err) => error!(
+                                    "Failed to remove cancelled \
                              job temp file {}: {}",
-                                temp_path.display(),
-                                err
-                            ),
+                                    temp_path.display(),
+                                    err
+                                ),
+                            }
                         }
                     }
                     for path in orphaned_sidecar_parts(Path::new(&job.output_path)) {

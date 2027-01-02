@@ -227,6 +227,7 @@ const STEP_LABELS: Record<string, string> = {
     waiting_to_finish: "Waiting for its turn to finish",
     joining: "Joining the parts",
     copying: "Copying to the library",
+    keeping_dolby_vision: "Carrying Dolby Vision over",
     checking_picture: "Checking the picture",
     saving: "Saving",
     checking_sound: "Checking the sound",

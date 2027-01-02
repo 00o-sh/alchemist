@@ -2266,6 +2266,9 @@ fn temp_output_path_for(path: &Path, job_id: i64) -> PathBuf {
     parent.join(format!("{filename}.alchemist.{job_id}.tmp"))
 }
 
+/// Added to the name of an unfinished file while Dolby Vision is carried over.
+pub const DOLBY_VISION_SUFFIX: &str = ".dolby";
+
 /// How much of a joined file is written before waiting for the disk.
 const COPY_PIECE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -3656,6 +3659,51 @@ impl Pipeline {
         }
     }
 
+    /// Puts the Dolby Vision of the original into its finished encode. That
+    /// fails rather than leave a film without it that should have it.
+    async fn carry_dolby_vision(
+        &self,
+        job_id: i64,
+        input: &Path,
+        encode: &Path,
+        film: crate::media::dolby_vision::Film,
+    ) -> Result<()> {
+        use crate::media::dolby_vision::carry_over;
+        let mut name = encode.as_os_str().to_os_string();
+        name.push(DOLBY_VISION_SUFFIX);
+        let output = PathBuf::from(name);
+        let steps = self.step_reporter(job_id);
+        steps.start(StepName::KeepingDolbyVision);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut work = tokio::task::spawn_blocking({
+            let (input, encode) = (input.to_path_buf(), encode.to_path_buf());
+            let (output, stop) = (output.clone(), stop.clone());
+            move || {
+                carry_over(&input, &film, &encode, &output, |done, total| {
+                    steps.progress(StepName::KeepingDolbyVision, done, total);
+                    !stop.load(std::sync::atomic::Ordering::Relaxed)
+                })
+            }
+        });
+        let result = loop {
+            tokio::select! {
+                result = &mut work => break result.map_err(std::io::Error::other)?,
+                () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                    if self.orchestrator.is_cancel_requested(job_id).await
+                        || self.should_stop_job(job_id).await.unwrap_or(false)
+                    {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        };
+        result?;
+        tokio::fs::rename(&output, encode).await?;
+        self.record_job_log(job_id, "info", "Dolby Vision carried over (profile 10).")
+            .await;
+        Ok(())
+    }
+
     /// Why the source must be kept: the streams, the length or the sound of the
     /// output are not what they should be.
     async fn replacement_problem(
@@ -3946,8 +3994,7 @@ impl Pipeline {
         let job_id = job.id;
         let input_size = std::fs::metadata(input_path)?.len();
 
-        let output_metadata = std::fs::metadata(context.temp_output_path)?;
-        let output_size = output_metadata.len();
+        let mut output_size = std::fs::metadata(context.temp_output_path)?.len();
 
         if input_size == 0 {
             tracing::error!("Job {}: Input file is empty. Finalizing as failed.", job_id);
@@ -3958,7 +4005,7 @@ impl Pipeline {
             ));
         }
 
-        let reduction = 1.0 - (output_size as f64 / input_size as f64);
+        let mut reduction = 1.0 - (output_size as f64 / input_size as f64);
         let encode_duration = context.encode_secs;
 
         // Snapshot config to an owned value and release the read lock immediately.
@@ -4011,6 +4058,34 @@ impl Pipeline {
             self.update_job_state(job_id, crate::db::JobState::Skipped)
                 .await?;
             return Ok(());
+        }
+
+        // Before the checks, so that they look at the file that stays.
+        if let Some(film) = dolby_vision_to_carry(context.plan, context.metadata, &config) {
+            match self
+                .carry_dolby_vision(job_id, input_path, context.temp_output_path, film)
+                .await
+            {
+                Ok(()) => {}
+                Err(crate::error::AlchemistError::Cancelled) => {
+                    return self
+                        .drop_encode(job_id, &context, crate::db::JobState::Cancelled)
+                        .await;
+                }
+                // The same every time, so trying again would not help.
+                Err(crate::error::AlchemistError::FFmpeg(problem)) => {
+                    tracing::warn!(job_id, "{problem}");
+                    self.record_job_log(job_id, "error", &problem).await;
+                    self.record_job_decision(job_id, "skip", "dolby_vision_not_kept")
+                        .await;
+                    return self
+                        .drop_encode(job_id, &context, crate::db::JobState::Skipped)
+                        .await;
+                }
+                Err(err) => return Err(err),
+            }
+            output_size = std::fs::metadata(context.temp_output_path)?.len();
+            reduction = 1.0 - (output_size as f64 / input_size as f64);
         }
 
         let mut vmaf_score = None;
@@ -4440,6 +4515,32 @@ impl Pipeline {
         )
         .await;
     }
+}
+
+/// What is needed to carry Dolby Vision over to an encode, if that is wanted.
+fn dolby_vision_to_carry(
+    plan: &TranscodePlan,
+    metadata: &MediaMetadata,
+    config: &crate::config::Config,
+) -> Option<crate::media::dolby_vision::Film> {
+    let wanted = config.transcode.dolby_vision == crate::config::DolbyVisionMode::Keep
+        && !plan.copy_video
+        && plan.output_codec == Some(crate::config::OutputCodec::Av1)
+        && plan.container == "mkv"
+        && !plan
+            .filters
+            .iter()
+            .any(|filter| matches!(filter, FilterStep::Tonemap { .. }));
+    let compatibility = metadata
+        .dolby_vision
+        .and_then(crate::media::dolby_vision::kept_compatibility)
+        .filter(|_| wanted)?;
+    Some(crate::media::dolby_vision::Film {
+        compatibility,
+        width: metadata.width,
+        height: metadata.height,
+        fps: metadata.fps,
+    })
 }
 
 async fn cleanup_temp_subtitle_output(job_id: i64, plan: &TranscodePlan) {
@@ -6936,6 +7037,131 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(root);
         Ok(found)
+    }
+
+    /// Finishes the AV1 encode of a film with Dolby Vision. Returns the Dolby
+    /// Vision profile of the result, whether the original exists, the job's
+    /// state and what is left in the folder.
+    async fn finalize_dolby_vision(
+        mode: crate::config::DolbyVisionMode,
+        seconds: &str,
+        cancel: bool,
+    ) -> anyhow::Result<Option<(Option<u64>, bool, crate::db::JobState, Vec<String>)>> {
+        use crate::media::dolby_vision::tests::{films, probe};
+        let Some(films) = films()? else {
+            return Ok(None);
+        };
+        let library = films.root.join("library");
+        std::fs::create_dir_all(&library)?;
+        let (input, output) = (library.join("film.mkv"), library.join("film-alchemist.mkv"));
+        std::fs::copy(&films.original, &input)?;
+        let path = films.root.join("test.db");
+        let db = Arc::new(Db::new(path.to_string_lossy().as_ref()).await?);
+        sqlx::query("UPDATE file_settings SET delete_source = 1")
+            .execute(&db.pool)
+            .await?;
+        db.enqueue_job(&input, &output, SystemTime::UNIX_EPOCH)
+            .await?;
+        let job = db
+            .get_job_by_input_path(input.to_string_lossy().as_ref())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing queued job"))?;
+        db.update_job_status(job.id, crate::db::JobState::Encoding)
+            .await?;
+        let temp_output = temp_output_path_for(&output, job.id);
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&films.encode)
+            .args(["-map", "0", "-c", "copy", "-t", seconds, "-f", "matroska"])
+            .arg(&temp_output)
+            .status()?;
+        assert!(status.success());
+        let pipeline = test_pipeline(db.clone(), false);
+        {
+            let mut config = pipeline.config.write().await;
+            config.transcode.dolby_vision = mode;
+            config.transcode.size_reduction_threshold = 0.0;
+            config.quality.enable_vmaf = false;
+        }
+        let plan = TranscodePlan {
+            requested_codec: crate::config::OutputCodec::Av1,
+            output_codec: Some(crate::config::OutputCodec::Av1),
+            encoder: Some(Encoder::Av1Svt),
+            audio: AudioStreamPlan::Copy,
+            ..cpu_h264_plan(24)
+        };
+        let mut metadata = FfmpegAnalyzer.analyze(&input).await?.metadata;
+        metadata.dolby_vision = Some(DolbyVision {
+            profile: Some(8),
+            compatibility: Some(1),
+        });
+        let result = pipeline
+            .build_execution_result_for_output(job.id, &plan, &temp_output)
+            .await;
+        let id = job.id;
+        if cancel {
+            pipeline.orchestrator.add_cancel_request(id).await;
+        }
+        let context = FinalizeJobContext {
+            source: FileStamp::of(&input)?,
+            execution_result: &result,
+            output_path: &output,
+            temp_output_path: &temp_output,
+            plan: &plan,
+            bypass_quality_gates: false,
+            encode_secs: 1.0,
+            encode_started_at: chrono::Utc::now(),
+            attempt_number: 1,
+            metadata: &metadata,
+        };
+        pipeline.finalize_job(job, &input, context).await?;
+        let state = db
+            .get_job_by_id(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing job"))?
+            .status;
+        let profile = if output.exists() {
+            let streams = probe(&output)?;
+            streams["streams"][0]["side_data_list"]
+                .as_array()
+                .and_then(|list| list.iter().find_map(|data| data["dv_profile"].as_u64()))
+        } else {
+            None
+        };
+        let mut left: Vec<String> = std::fs::read_dir(&library)?
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        Ok(Some((profile, input.exists(), state, left)))
+    }
+
+    #[tokio::test]
+    async fn an_av1_encode_keeps_dolby_vision_when_asked() -> anyhow::Result<()> {
+        use crate::config::DolbyVisionMode::{Hdr10, Keep};
+        use crate::db::JobState::{Cancelled, Completed, Skipped};
+        let (film, done) = ("film.mkv".to_string(), "film-alchemist.mkv".to_string());
+        for (mode, seconds, cancel, expected) in [
+            (
+                Keep,
+                "9",
+                false,
+                (Some(10), false, Completed, vec![done.clone()]),
+            ),
+            (Hdr10, "9", false, (None, false, Completed, vec![done])),
+            // The last second is missing.
+            (Keep, "2", false, (None, true, Skipped, vec![film.clone()])),
+            (Keep, "9", true, (None, true, Cancelled, vec![film])),
+        ] {
+            let Some(found) = finalize_dolby_vision(mode, seconds, cancel).await? else {
+                return Ok(());
+            };
+            assert_eq!(
+                found, expected,
+                "{mode:?}, {seconds} s, cancelled: {cancel}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

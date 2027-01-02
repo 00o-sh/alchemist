@@ -96,7 +96,14 @@ export function humanizeSkipReason(reason: string): ExplanationView {
                 "dolby_vision",
                 "Dolby Vision kept",
                 "The film has Dolby Vision, which a conversion would drop, leaving plain HDR10. Alchemist leaves it as it is.",
-                "To convert these films anyway, set Dolby Vision to \"Convert to HDR10\" in Settings -> Transcoding.",
+                "To convert these films, set Dolby Vision to \"Keep in AV1\" or \"Convert to HDR10\" in Settings -> Transcoding. Keeping it needs AV1 in an MKV file.",
+            );
+        case "dolby_vision_not_kept":
+            return makeDecision(
+                "dolby_vision_not_kept",
+                "Dolby Vision could not be kept",
+                "The film was converted, but its Dolby Vision did not fit the new file, so Alchemist threw the new file away and kept the original. The job log says why.",
+                "To convert this film without Dolby Vision, set Dolby Vision to \"Convert to HDR10\" in Settings -> Transcoding.",
             );
         case "dolby_vision_only":
             return makeDecision(

@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **AV1 that keeps Dolby Vision.** With `[transcode] dolby_vision = "keep"`
+  (Settings → Transcoding), the Dolby Vision data of every frame is carried over
+  to the AV1 file (profile 10). Players without support for it show HDR10. If
+  any of it does not fit the encode, the encode is dropped and the original stays. Films
+  without a plain picture under Dolby Vision (profile 5) are still left alone.
 - **Blu-ray and TV streams.** `.m2ts`, `.mts` and `.ts` files are found and
   converted like any other film. They were passed over without a word. The
   numbered pieces in the `BDMV` folder of a disc are left alone.
