@@ -131,6 +131,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- A cover that is stored as an ordinary video track is no longer taken for the
+  film. Such a film was queued as `mjpeg` or `png`, even when it needed nothing
+  ([upstream #20](https://github.com/bybrooklyn/alchemist/issues/20)).
 - On Windows with FFmpeg 9.1, a film whose video stops before its audio could
   pass as complete. ffprobe returned nothing in some runs, and that was taken
   for "no audio after the video".
