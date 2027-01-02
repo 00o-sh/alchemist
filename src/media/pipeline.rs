@@ -5723,6 +5723,114 @@ mod tests {
         Ok(())
     }
 
+    /// A Blu-ray stream: times that start late, no index, the Dolby Vision
+    /// layer as a second video track, and sound that Matroska cannot hold.
+    #[tokio::test]
+    async fn a_blu_ray_stream_is_encoded_in_parts_without_losing_a_frame() -> anyhow::Result<()> {
+        if !ffmpeg_ready() {
+            return Ok(());
+        }
+        let root = std::env::temp_dir().join(format!("alchemist_bd_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root)?;
+        let input = root.join("film.m2ts");
+        let output = root.join("film-out.mkv");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=s=320x180:r=24000/1001:d=70")
+            .args(["-f", "lavfi", "-i", "testsrc2=s=160x90:r=24000/1001:d=70"])
+            .args(["-f", "lavfi", "-i", "sine=440:r=48000:d=70"])
+            .args(["-map", "0", "-map", "1", "-map", "2", "-map", "2"])
+            .args(["-streamid", "0:4113", "-streamid", "1:4117"])
+            .args(["-streamid", "2:4352", "-streamid", "3:4353"])
+            .args(["-c:v", "libx264", "-g", "24", "-pix_fmt", "yuv420p"])
+            .args(["-c:a:0", "pcm_bluray", "-ac:a:0", "2", "-c:a:1", "ac3"])
+            .args(["-output_ts_offset", "4200", "-mpegts_m2ts_mode", "1"])
+            .args(["-f", "mpegts"])
+            .arg(&input)
+            .status()?;
+        assert!(status.success());
+        let analysis = FfmpegAnalyzer.analyze(&input).await?;
+        assert_eq!(analysis.metadata.width, 320);
+        let db = Arc::new(Db::new(root.join("test.db").to_string_lossy().as_ref()).await?);
+        let pipeline = test_pipeline(db.clone(), false);
+        db.enqueue_job(&input, &output, SystemTime::UNIX_EPOCH)
+            .await?;
+        let job = db
+            .get_job_by_input_path(input.to_string_lossy().as_ref())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing queued job"))?;
+        let temp_output = temp_output_path_for(&output, job.id);
+        let plan = TranscodePlan {
+            decision: TranscodeDecision::Transcode {
+                reason: "blu-ray".to_string(),
+            },
+            is_remux: false,
+            copy_video: false,
+            output_path: Some(temp_output.clone()),
+            container: "mkv".to_string(),
+            requested_codec: crate::config::OutputCodec::H264,
+            output_codec: Some(crate::config::OutputCodec::H264),
+            encoder: Some(Encoder::H264X264),
+            backend: Some(EncoderBackend::Cpu),
+            rate_control: Some(RateControl::Crf { value: 30 }),
+            encoder_preset: Some("ultrafast".to_string()),
+            threads: 0,
+            audio: AudioStreamPlan::PerTrack {
+                tracks: vec![
+                    AudioTrackPlan {
+                        source_index: 0,
+                        action: AudioTrackAction::Transcode {
+                            codec: AudioCodec::Opus,
+                            bitrate_kbps: 128,
+                        },
+                    },
+                    AudioTrackPlan {
+                        source_index: 1,
+                        action: AudioTrackAction::Copy,
+                    },
+                ],
+            },
+            audio_stream_indices: None,
+            subtitles: SubtitleStreamPlan::CopyAllCompatible,
+            filters: Vec::new(),
+            allow_fallback: true,
+            fallback: None,
+        };
+        set_test_resume_segment_length(Some(20));
+        let result = pipeline
+            .execute_resumable_transcode(
+                &job,
+                &plan,
+                &analysis.metadata,
+                &temp_output,
+                None,
+                &mut JobSlot::unlimited(),
+            )
+            .await;
+        set_test_resume_segment_length(None);
+        assert!(result?.is_some());
+        let frames = |file: &Path| -> anyhow::Result<u64> {
+            let probe = Command::new("ffprobe")
+                .args(["-v", "error", "-select_streams", "v:0", "-count_packets"])
+                .args(["-show_entries", "stream=nb_read_packets", "-of"])
+                .arg("default=nw=1:nk=1")
+                .arg(file)
+                .output()?;
+            let text = String::from_utf8_lossy(&probe.stdout).into_owned();
+            Ok(text.lines().next().unwrap_or_default().trim().parse()?)
+        };
+        assert_eq!(frames(&temp_output)?, frames(&input)?);
+        let counts = crate::media::analyzer::Analyzer::probe_stream_counts(&temp_output).await?;
+        assert_eq!((counts.video, counts.audio), (1, 2), "{counts:?}");
+        assert_eq!(
+            output_replaces_source_problem(&plan, &analysis.metadata, &counts),
+            None
+        );
+        let _ = pipeline.purge_resume_session_state(job.id).await;
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
     fn set_test_resume_segment_length(value: Option<i64>) {
         RESUME_SEGMENT_LENGTH_OVERRIDE.with(|cell| cell.set(value));
     }

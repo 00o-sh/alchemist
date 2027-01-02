@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Blu-ray and TV streams.** `.m2ts`, `.mts` and `.ts` files are found and
+  converted like any other film. They were passed over without a word. The
+  numbered pieces in the `BDMV` folder of a disc are left alone.
 - **Leave what people watch alone.** With `leave_watched_shows = true` and
   `leave_watched_movies = true` (Settings → Transcoding), shows and films that
   somebody played in the last 12 months are not touched. They wait in the queue
