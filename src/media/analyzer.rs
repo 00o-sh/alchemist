@@ -34,6 +34,8 @@ const FFPROBE_ANALYZE_ARGS: &[&str] = &[
 // v7: the dispositions are read. Without them, a poster larger than the film
 //     was taken for the film, and no track counted as default or forced.
 // v8: metadata carries `dolby_vision`. Older entries would convert such films.
+// The Dolby Vision layer as a track of its own needs no v9: that is found in
+// transport streams, which were never analyzed before.
 const ANALYZER_REPORT_CACHE_SCHEMA: &str = "analysis_report_v8";
 static FFPROBE_VERSION_MARKER: OnceCell<String> = OnceCell::const_new();
 
@@ -264,10 +266,10 @@ async fn tail_probe_window(
 /// container end (`V`, which leaves out cover art), then the audio from the
 /// last video packet on, which for a healthy file is at most one GOP. Any
 /// failure yields unknown values (never a skip).
-async fn probe_video_end(path: &Path, container_duration: f64) -> VideoEnd {
+async fn probe_video_end(path: &Path, container_start: f64, container_duration: f64) -> VideoEnd {
     let mut last_video = None;
     for &window in TAIL_PROBE_WINDOWS_SECS {
-        let from = (container_duration - window).max(0.0);
+        let from = tail_from(container_start, container_duration, window);
         match tail_probe_window(path, TailStreams::Video, from).await {
             Ok(Some(TailProbe::Found {
                 last_end,
@@ -277,7 +279,7 @@ async fn probe_video_end(path: &Path, container_duration: f64) -> VideoEnd {
                 break;
             }
             Ok(Some(TailProbe::Empty)) => {
-                if from <= 0.0 {
+                if window >= container_duration {
                     // Whole file scanned: the video stream has no packets.
                     return VideoEnd {
                         gap_secs: Some(container_duration),
@@ -484,6 +486,7 @@ pub struct Format {
     #[serde(default)]
     pub format_name: String,
     pub format_long_name: Option<String>,
+    pub start_time: Option<String>,
     #[serde(default)]
     pub duration: String,
     #[serde(default)]
@@ -504,9 +507,13 @@ impl AnalyzerTrait for FfmpegAnalyzer {
         // main probe already holds.
         let video_end = match serde_json::from_slice::<FfprobeMetadata>(&output.stdout)
             .ok()
-            .and_then(|probe| parse_f64(&probe.format.duration))
-        {
-            Some(duration) if duration > 0.0 => probe_video_end(&path, duration).await,
+            .and_then(|probe| {
+                let start = probe.format.start_time.as_deref().and_then(parse_f64);
+                Some((start.unwrap_or(0.0), parse_f64(&probe.format.duration)?))
+            }) {
+            Some((start, duration)) if duration > 0.0 => {
+                probe_video_end(&path, start, duration).await
+            }
             _ => VideoEnd::default(),
         };
 
@@ -672,7 +679,7 @@ impl AnalyzerTrait for FfmpegAnalyzer {
                 video_end_gap_secs: video_end.gap_secs,
                 video_end_secs: video_end.end_secs,
                 video_stream_index: Some(video_stream_index),
-                dolby_vision: dolby_vision(video_stream),
+                dolby_vision: film_dolby_vision(video_stream, &metadata.streams),
             };
 
             let analysis_report = build_analyzer_report(
@@ -1278,7 +1285,7 @@ fn build_analyzer_report(
     if has_bt2020_metadata && has_missing_color_transfer {
         push_label(&mut labels, AnalyzerLabel::Bt2020WithoutTransfer);
     }
-    if dolby_vision(video_stream).is_some() {
+    if film_dolby_vision(video_stream, streams).is_some() {
         push_label(&mut labels, AnalyzerLabel::DolbyVisionMetadata);
     }
     if video_stream
@@ -1417,6 +1424,26 @@ fn subtitle_codec_is_styled(codec_name: &str) -> bool {
 }
 
 /// What the stream's Dolby Vision record says, if it has one.
+/// The Dolby Vision record of the film. In a Blu-ray stream it is not on the
+/// picture but on a second video track that holds the Dolby Vision layer.
+fn film_dolby_vision(
+    film: &Stream,
+    streams: &[Stream],
+) -> Option<crate::media::pipeline::DolbyVision> {
+    dolby_vision(film).or_else(|| {
+        streams
+            .iter()
+            .filter(|stream| stream.codec_type == "video")
+            .find_map(dolby_vision)
+    })
+}
+
+/// Where the last `window` seconds begin in the times of the container, which
+/// start at `start`: near zero in most files, but anywhere in a Blu-ray stream.
+fn tail_from(start: f64, duration: f64, window: f64) -> f64 {
+    start + (duration - window).max(0.0)
+}
+
 fn dolby_vision(stream: &Stream) -> Option<crate::media::pipeline::DolbyVision> {
     stream
         .side_data_list
@@ -1629,7 +1656,7 @@ mod tests {
                 .arg(&path)
                 .status()?;
             anyhow::ensure!(made.success());
-            let end = probe_video_end(&path, 60.0).await;
+            let end = probe_video_end(&path, 0.0, 60.0).await;
             assert!(
                 (end.end_secs.unwrap_or_default() - f64::from(video_secs)).abs() < 0.5,
                 "{end:?}"
@@ -2438,6 +2465,73 @@ mod tests {
                 )
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dolby_vision_in_a_track_of_its_own_is_noticed() {
+        // A Blu-ray stream has the picture in one track and the Dolby Vision
+        // layer, with the record, in a second and smaller one.
+        let mut film = stream("video", "hevc");
+        film.width = Some(3840);
+        film.height = Some(2160);
+        let mut layer = stream("video", "hevc");
+        layer.width = Some(1920);
+        layer.height = Some(1080);
+        layer.side_data_list = vec![SideData {
+            side_data_type: Some("DOVI configuration record".to_string()),
+            dv_profile: Some(7),
+            dv_bl_signal_compatibility_id: Some(6),
+        }];
+        let streams = vec![film, layer];
+        let Some((index, film)) = select_video_stream(&streams) else {
+            panic!("no film");
+        };
+        assert_eq!(index, 0);
+        assert_eq!(
+            film_dolby_vision(film, &streams),
+            Some(crate::media::pipeline::DolbyVision {
+                profile: Some(7),
+                compatibility: Some(6),
+            })
+        );
+        assert_eq!(film_dolby_vision(film, &streams[..1]), None);
+    }
+
+    /// The times in a Blu-ray stream do not start at zero. Counting the last
+    /// seconds from zero made ffprobe read the whole film.
+    #[tokio::test]
+    async fn the_end_of_a_stream_that_starts_late_is_read_alone() -> anyhow::Result<()> {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return Ok(());
+        }
+        let file = std::env::temp_dir().join(format!("late_{}.m2ts", rand::random::<u64>()));
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args([
+                "testsrc=size=320x240:rate=24:duration=60",
+                "-c:v",
+                "libx264",
+            ])
+            .args(["-g", "24", "-output_ts_offset", "4200", "-f", "mpegts"])
+            .arg(&file)
+            .status()?;
+        assert!(status.success());
+        let start = FfmpegAnalyzer.analyze(&file).await?.metadata;
+        let args = tail_probe_args(TailStreams::Video, tail_from(4201.4, 60.0, 10.0));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = run_ffprobe(&args, &file).await?;
+        let _ = std::fs::remove_file(&file);
+        let packets = String::from_utf8_lossy(&output.stdout)
+            .matches("codec_type")
+            .count();
+        assert!((1..24 * 20).contains(&packets), "{packets} packets");
+        let end = start.video_end_secs.unwrap_or_default();
+        assert!((end - 60.0).abs() < 0.5, "{end}");
         Ok(())
     }
 

@@ -52,6 +52,9 @@ impl Scanner {
                 "mov".to_string(),
                 "avi".to_string(),
                 "m4v".to_string(),
+                "m2ts".to_string(),
+                "mts".to_string(),
+                "ts".to_string(),
             ],
         }
     }
@@ -101,7 +104,7 @@ impl Scanner {
             let Ok(entry) = entry_result else {
                 continue;
             };
-            if !is_scannable_file(&entry) {
+            if !is_scannable_file(&entry) || in_disc_folder(entry.path(), &directory) {
                 continue;
             }
             let Some(ext) = entry.path().extension().and_then(|value| value.to_str()) else {
@@ -181,7 +184,9 @@ impl Scanner {
                 // regardless of aggressive-pruning config. Returning false
                 // for a directory here stops the walk from descending into
                 // it at all, rather than filtering its contents out later.
-                if has_hidden_component(entry.path(), &root_for_filter) {
+                if has_hidden_component(entry.path(), &root_for_filter)
+                    || in_disc_folder(entry.path(), &root_for_filter)
+                {
                     return false;
                 }
                 if crate::config::excluded_by(&exclude_paths, entry.path()).is_some() {
@@ -326,6 +331,28 @@ pub(crate) fn has_hidden_component(path: &Path, root: &Path) -> bool {
     })
 }
 
+/// True below the `BDMV` folder of a Blu-ray disc (or for the folder itself).
+/// It holds the film, menus and trailers as numbered pieces that belong
+/// together, so none of them may be converted and deleted on its own. As with
+/// hidden folders, only components below `root` count.
+pub(crate) fn in_disc_folder(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|relative| {
+        relative
+            .components()
+            .any(|component| component.as_os_str().eq_ignore_ascii_case("BDMV"))
+    })
+}
+
+/// MPEG transport streams, as on Blu-ray discs (`.m2ts`) and from TV (`.ts`).
+/// They have no index, so a jump into one is not exact.
+pub(crate) fn is_transport_stream(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        ["ts", "m2ts", "mts"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +395,44 @@ mod tests {
             .collect();
         fs::remove_dir_all(&root)?;
         assert_eq!(found, vec![root.join("Keep/a.mkv")]);
+        Ok(())
+    }
+
+    /// A Blu-ray folder holds the film next to menus and trailers as numbered
+    /// pieces, so nothing in it is a film of its own.
+    #[test]
+    fn transport_streams_are_found_but_not_the_pieces_of_a_disc() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("alchemist_m2ts_{}", rand::random::<u64>()));
+        for file in [
+            "Film/Film.m2ts",
+            "Film/BDMV/STREAM/00001.m2ts",
+            "Other/bdmv/stream/00002.M2TS",
+            "Show/a.ts",
+            "Show/b.MTS",
+        ] {
+            let path = root.join(file);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, b"x")?;
+        }
+        let mut found: Vec<_> = Scanner::new()
+            .scan(vec![root.clone()])
+            .into_iter()
+            .map(|media| media.path)
+            .collect();
+        found.sort();
+        let bounded = Scanner::new().scan_directory_bounded(
+            root.clone(),
+            true,
+            100,
+            100,
+            Instant::now() + std::time::Duration::from_secs(30),
+        );
+        fs::remove_dir_all(&root)?;
+        let expected = ["Film/Film.m2ts", "Show/a.ts", "Show/b.MTS"].map(|file| root.join(file));
+        assert_eq!(found, expected);
+        assert_eq!(bounded.files.len(), expected.len(), "{:?}", bounded.files);
         Ok(())
     }
 

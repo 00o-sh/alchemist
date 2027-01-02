@@ -24,6 +24,9 @@ pub const TEST_CLIP_SECS: f64 = CLIP_SECS + 2.0;
 const MAX_SHIFT: usize = 3;
 /// Clips keep this far from a join, where the shift can change midway.
 const JOIN_MARGIN_SECS: f64 = 2.0;
+/// How much earlier a transport stream is read. A jump into one can land
+/// between two keyframes, and then the picture starts at the next one.
+const TRANSPORT_STREAM_LEAD_SECS: f64 = 10.0;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 /// VMAF of each clip, in film order. Never empty.
@@ -109,10 +112,11 @@ impl PictureCheck<'_> {
         let frames = self.clip_frames();
         let threads = std::thread::available_parallelism().map_or(4, usize::from);
         let graph = format!(
-            "[0:v:0]{},format=yuv420p[encoded];[1:{}]{},format=yuv420p[source];\
+            "[0:v:0]{},format=yuv420p[encoded];[1:{}]{}{},format=yuv420p[source];\
              [encoded][source]libvmaf=n_threads={threads}",
             pick_frames(MAX_SHIFT, frames),
             self.source_stream(),
+            self.skip_lead(start),
             pick_frames(shift, frames),
         );
         let log = self
@@ -132,10 +136,11 @@ impl PictureCheck<'_> {
         };
         let small = "scale=480:270:flags=fast_bilinear,format=gray";
         let mut graph = format!(
-            "[0:v:0]{},{small},split={candidates}{};[1:{}]{small},split={candidates}{}",
+            "[0:v:0]{},{small},split={candidates}{};[1:{}]{}{small},split={candidates}{}",
             pick_frames(MAX_SHIFT, frames),
             labels('e'),
             self.source_stream(),
+            self.skip_lead(starts[1]),
             labels('s'),
         );
         let mut outputs = Vec::new();
@@ -160,12 +165,17 @@ impl PictureCheck<'_> {
         graph: &str,
         outputs: &[&str],
     ) -> Result<String, String> {
-        // A second more than needed covers the shifted frames.
-        let length = format!("{:.3}", CLIP_SECS + 1.0);
         let mut command = Command::new(ffmpeg);
         command.args(["-hide_banner", "-nostdin", "-nostats"]);
-        for (input, start) in [self.encoded, self.source].into_iter().zip(starts) {
-            let start = format!("{start:.3}");
+        let leads = [0.0, self.lead_secs(starts[1])];
+        for ((input, start), lead) in [self.encoded, self.source]
+            .into_iter()
+            .zip(starts)
+            .zip(leads)
+        {
+            let start = format!("{:.3}", start - lead);
+            // A second more than needed covers the shifted frames.
+            let length = format!("{:.3}", lead + CLIP_SECS + 1.0);
             command
                 .args(["-ss", &start, "-t", &length, "-an", "-sn", "-dn", "-i"])
                 .arg(input);
@@ -187,6 +197,23 @@ impl PictureCheck<'_> {
         } else {
             let last = log.lines().last().unwrap_or_default().trim();
             Err(format!("FFmpeg failed: {last}"))
+        }
+    }
+
+    /// Seconds read from the source before a clip that starts at `start`.
+    fn lead_secs(&self, start: f64) -> f64 {
+        if super::scanner::is_transport_stream(self.source) {
+            TRANSPORT_STREAM_LEAD_SECS.min(start)
+        } else {
+            0.0
+        }
+    }
+
+    /// The filter that drops what was read before the clip, if anything was.
+    fn skip_lead(&self, start: f64) -> String {
+        match self.lead_secs(start) {
+            lead if lead > 0.0 => format!("trim=start={lead:.3},"),
+            _ => String::new(),
         }
     }
 
@@ -619,6 +646,55 @@ mod tests {
         std::fs::remove_dir_all(&dir)?;
         let scores = scores.map_err(anyhow::Error::msg)?;
         assert!(scores.lowest() > 95.0, "{scores:?}");
+        Ok(())
+    }
+
+    /// A transport stream has no index: a jump into it lands between two
+    /// keyframes, and the picture starts only at the next one.
+    #[tokio::test]
+    async fn a_transport_stream_source_is_lined_up() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("alchemist_ts_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let (source, copy) = (dir.join("source.m2ts"), dir.join("copy.mkv"));
+        let offset = "4200";
+        run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                SCENE,
+                "-c:v",
+                "libx264",
+                "-g",
+                "48",
+                "-crf",
+                "12",
+                "-output_ts_offset",
+                offset,
+                "-mpegts_m2ts_mode",
+                "1",
+                "-f",
+                "mpegts",
+            ],
+            &source,
+        )?;
+        run_ffmpeg(&["-i", &source.to_string_lossy(), "-c", "copy"], &copy)?;
+        let mut shifts = Vec::new();
+        for start in [5.0, 10.5, 21.3] {
+            shifts.push(check(&source, &copy).find_shift("ffmpeg", [start; 2]).await);
+        }
+        let scores = match scoring_ffmpeg().await {
+            Some(_) => Some(check(&source, &copy).run(|_, _| ()).await),
+            None => None,
+        };
+        std::fs::remove_dir_all(&dir)?;
+        for shift in shifts {
+            let shift = shift.map_err(anyhow::Error::msg)?;
+            assert!(shift.abs_diff(MAX_SHIFT) <= 1, "{shift}");
+        }
+        if let Some(scores) = scores {
+            assert!(scores.map_err(anyhow::Error::msg)?.lowest() > 95.0);
+        }
         Ok(())
     }
 

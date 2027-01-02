@@ -433,7 +433,8 @@ fn resolve_watch_root_and_hidden(path: &Path, roots: &[WatchRoot]) -> (Option<Pa
     if let Some(root) = raw_match {
         return (
             Some(root.raw.clone()),
-            crate::media::scanner::has_hidden_component(path, &root.raw),
+            crate::media::scanner::has_hidden_component(path, &root.raw)
+                || crate::media::scanner::in_disc_folder(path, &root.raw),
         );
     }
 
@@ -456,7 +457,8 @@ fn resolve_watch_root_and_hidden(path: &Path, roots: &[WatchRoot]) -> (Option<Pa
         {
             return (
                 Some(canonical_root.clone()),
-                crate::media::scanner::has_hidden_component(&canonical_path, canonical_root),
+                crate::media::scanner::has_hidden_component(&canonical_path, canonical_root)
+                    || crate::media::scanner::in_disc_folder(&canonical_path, canonical_root),
             );
         }
     }
