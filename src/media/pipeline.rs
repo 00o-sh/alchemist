@@ -1727,6 +1727,37 @@ impl Pipeline {
         }
     }
 
+    /// Waits while the disk of `path` has less than `system.min_free_space_gb`
+    /// free. The parts of one film can take a hundred gigabytes, so looking
+    /// only before it starts is not enough.
+    async fn wait_for_space(&self, job_id: i64, path: &Path) -> Result<()> {
+        use crate::system::disk_space::is_below_min_free;
+        let mut waiting = None;
+        loop {
+            let min_gb = self.config.read().await.system.min_free_space_gb;
+            if !is_below_min_free(free_space(path).await, min_gb) {
+                return Ok(());
+            }
+            if self.orchestrator.is_cancel_requested(job_id).await
+                || self.should_stop_job(job_id).await?
+            {
+                return Err(crate::error::AlchemistError::Cancelled);
+            }
+            if waiting.is_none() {
+                let message = format!(
+                    "Less than {min_gb} GB free at {}. Waiting until there is more.",
+                    path.parent().unwrap_or(path).display()
+                );
+                tracing::warn!(job_id, "{message}");
+                self.record_job_log(job_id, "warn", &message).await;
+                let steps = self.step_reporter(job_id);
+                steps.start(StepName::WaitingForSpace);
+                waiting = Some(steps);
+            }
+            tokio::time::sleep(SPACE_CHECK_EVERY).await;
+        }
+    }
+
     async fn concat_resume_segments(
         &self,
         job_id: i64,
@@ -1796,7 +1827,21 @@ impl Pipeline {
         if temp_output_path.exists() {
             let _ = tokio::fs::remove_file(temp_output_path).await;
         }
-        let joined_path = join_path(&manifest_path, temp_output_path);
+        let total_bytes = segments
+            .iter()
+            .filter_map(|segment| std::fs::metadata(&segment.temp_path).ok())
+            .map(|file| file.len())
+            .sum::<u64>();
+        let min_gb = self.config.read().await.system.min_free_space_gb;
+        // For a while the film is there twice: in parts and joined.
+        let after_join = free_space(&manifest_path)
+            .await
+            .map(|free| free.saturating_sub(total_bytes));
+        let joined_path = if crate::system::disk_space::is_below_min_free(after_join, min_gb) {
+            temp_output_path.to_path_buf()
+        } else {
+            join_path(&manifest_path, temp_output_path)
+        };
         let steps = self.step_reporter(job_id);
         steps.start(StepName::Joining);
 
@@ -1807,11 +1852,6 @@ impl Pipeline {
             &ffmpeg_muxer_for_container(container),
             &joined_path,
         ));
-        let total_bytes = segments
-            .iter()
-            .filter_map(|segment| std::fs::metadata(&segment.temp_path).ok())
-            .map(|file| file.len())
-            .sum::<u64>();
         let show_progress = async {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -1992,6 +2032,7 @@ impl Pipeline {
             }
             // One retry per segment: segment encodes have failed under heavy GPU
             // load (an audio encoder opening late) and passed on a rerun.
+            self.wait_for_space(job.id, &segment.temp_path).await?;
             if let Err(err) = self
                 .encode_resume_segment(job, plan, metadata, segment)
                 .await
@@ -2271,6 +2312,18 @@ pub const DOLBY_VISION_SUFFIX: &str = ".dolby";
 
 /// How much of a joined file is written before waiting for the disk.
 const COPY_PIECE_BYTES: usize = 32 * 1024 * 1024;
+
+const SPACE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Free bytes on the disk of `path`, when that is known.
+async fn free_space(path: &Path) -> Option<u64> {
+    let path = path.to_path_buf();
+    // A network share that hangs must not hold up everything else.
+    tokio::task::spawn_blocking(move || crate::system::disk_space::available_bytes_for_path(&path))
+        .await
+        .ok()
+        .flatten()
+}
 
 /// Where the segments are joined: beside them when they are on a scratch
 /// folder, otherwise straight in `temp_output_path`. FFmpeg's many small writes
@@ -3528,12 +3581,26 @@ impl Pipeline {
             }
             _ => {}
         }
+        if status == crate::db::JobState::Skipped {
+            self.drop_parts(job_id).await;
+        }
 
         let _ = self
             .event_channels
             .jobs
             .send(crate::db::JobEvent::StateChanged { job_id, status });
         Ok(())
+    }
+
+    /// Removes the parts of a film that was being encoded before a setting
+    /// changed and is now left alone. Nothing would ever use them again.
+    async fn drop_parts(&self, job_id: i64) {
+        if let Err(err) = self.purge_resume_session_state(job_id).await {
+            tracing::warn!(
+                job_id,
+                "Failed to remove the parts of a skipped film: {err}"
+            );
+        }
     }
 
     fn announce_job_state(&self, job_id: i64, status: crate::db::JobState) {
@@ -3548,6 +3615,9 @@ impl Pipeline {
     async fn finish_analysis(&self, job_id: i64, status: crate::db::JobState) -> Result<()> {
         if self.db.finish_analysis(job_id, status).await? {
             self.announce_job_state(job_id, status);
+            if status == crate::db::JobState::Skipped {
+                self.drop_parts(job_id).await;
+            }
         }
         Ok(())
     }
@@ -8369,8 +8439,36 @@ mod tests {
         db.set_resume_segment_encode_secs(job.id, 0, 500.0).await?;
 
         let mut slot = JobSlot::unlimited();
-        let resumed_at = std::time::Instant::now();
         let temp_output = temp_output_path_for(&output, job.id);
+
+        // No disk has this much free, so nothing more is encoded.
+        pipeline.config.write().await.system.min_free_space_gb = u32::MAX;
+        let (waited, ()) = tokio::join!(
+            pipeline.execute_resumable_transcode(
+                &job,
+                &plan,
+                &analysis.metadata,
+                &temp_output,
+                None,
+                &mut slot,
+            ),
+            async {
+                while db.steps.get(job.id).map(|step| step.name) != Some(StepName::WaitingForSpace)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                pipeline.orchestrator.add_cancel_request(job.id).await;
+            }
+        );
+        assert!(matches!(
+            waited,
+            Err(crate::error::AlchemistError::Cancelled)
+        ));
+        assert!(!segments[1].temp_path.exists());
+        pipeline.orchestrator.remove_cancel_request(job.id).await;
+        pipeline.config.write().await.system.min_free_space_gb = 0;
+
+        let resumed_at = std::time::Instant::now();
         let result = pipeline
             .execute_resumable_transcode(
                 &job,
@@ -8397,7 +8495,15 @@ mod tests {
         assert_eq!(segments.len(), 3);
         assert!(segments.iter().all(|segment| segment.status == "completed"));
 
-        let _ = pipeline.purge_resume_session_state(job.id).await;
+        // A setting changed and the film is left alone: its parts go too.
+        let parts = PathBuf::from(&segments[0].temp_path);
+        assert!(parts.exists());
+        pipeline
+            .update_job_state(job.id, crate::db::JobState::Skipped)
+            .await?;
+        assert!(!parts.exists());
+        assert!(db.get_resume_session(job.id).await?.is_none());
+
         let _ = std::fs::remove_dir_all(temp_root);
         let _ = std::fs::remove_file(db_path);
         set_test_resume_segment_length(None);

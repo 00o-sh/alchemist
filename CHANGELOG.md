@@ -139,6 +139,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **The scratch folder can no longer fill its disk.** `min_free_space_gb` was
+  only checked on the disk of the library, and only before a film started. It
+  now counts for the scratch folder too, and is checked before every part. A
+  film that is too big to join on the scratch folder is joined in the library.
+- The parts of a half-encoded film are removed when the film is then skipped,
+  for example after a setting changed. They used to stay until the next start.
 - A cover that is stored as an ordinary video track is no longer taken for the
   film. Such a film was queued as `mjpeg` or `png`, even when it needed nothing
   ([upstream #20](https://github.com/bybrooklyn/alchemist/issues/20)).

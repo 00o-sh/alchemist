@@ -145,15 +145,16 @@ impl Agent {
     }
 
     /// AUTO-3: returns `true` when the engine should hold this iteration because
-    /// the next queued job's output filesystem has less than
+    /// the scratch folder or the next queued job's output filesystem has less than
     /// `system.min_free_space_gb` free. Fails open — a disabled guardrail, no
     /// queued job, or an undeterminable free-space value never holds.
     async fn disk_guardrail_should_hold(&self) -> bool {
-        let (min_gb, queue) = {
+        let (min_gb, queue, scratch) = {
             let config = self.config.read().await;
             (
                 config.system.min_free_space_gb,
                 config.transcode.queue_rule(),
+                config.files.scratch_dir.clone(),
             )
         };
         if min_gb == 0 {
@@ -182,24 +183,33 @@ impl Agent {
         // Enumerating and refreshing every mount is blocking syscall work, and a
         // stale network mount can make it hang for seconds. This runs on every
         // engine-loop iteration, so keep it off the async worker.
-        let probe_dir = output_dir.clone();
-        let available = match tokio::task::spawn_blocking(move || {
-            crate::system::disk_space::available_bytes_for_path(&probe_dir)
+        let dirs: Vec<PathBuf> = scratch
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .into_iter()
+            .chain([output_dir])
+            .collect();
+        let low = match tokio::task::spawn_blocking(move || {
+            dirs.into_iter().find_map(|dir| {
+                let available = crate::system::disk_space::available_bytes_for_path(&dir);
+                crate::system::disk_space::is_below_min_free(available, min_gb)
+                    .then_some((dir, available))
+            })
         })
         .await
         {
-            Ok(available) => available,
+            Ok(low) => low,
             Err(e) => {
                 debug!("Disk guardrail: free-space probe failed: {e}");
                 return false;
             }
         };
 
-        if crate::system::disk_space::is_below_min_free(available, min_gb) {
+        if let Some((dir, available)) = low {
             let free_gib = available.map_or(0.0, crate::system::disk_space::as_gib);
             self.engage_disk_block(format!(
                 "low disk space on {}: {:.1} GiB free, {} GiB minimum",
-                output_dir.display(),
+                dir.display(),
                 free_gib,
                 min_gb
             ));

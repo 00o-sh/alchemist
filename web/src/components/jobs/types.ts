@@ -224,6 +224,7 @@ export function logLevelClass(level: string): string {
 const STEP_LABELS: Record<string, string> = {
     testing_quality: "Testing the quality",
     waiting_for_encoder: "Waiting for a free encoder",
+    waiting_for_space: "Waiting for free disk space",
     waiting_to_finish: "Waiting for its turn to finish",
     joining: "Joining the parts",
     copying: "Copying to the library",

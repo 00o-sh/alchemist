@@ -13,6 +13,7 @@ use tokio::sync::broadcast::Sender;
 pub enum StepName {
     TestingQuality,
     WaitingForEncoder,
+    WaitingForSpace,
     WaitingToFinish,
     Joining,
     Copying,
