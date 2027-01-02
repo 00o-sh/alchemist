@@ -1,18 +1,11 @@
-# The same Rust tests on a Mac, and the native Mac app. In a workflow of its own
-# and not required for a merge: GitHub can leave a Mac job waiting for hours,
-# and no fix should have to wait for that.
+# The same Rust tests on a Mac, and the native Mac app. Once a week and by hand:
+# GitHub has few Macs, a job can wait for hours, and it stops the workflows of a
+# fork that uses too many machines.
 name: macOS
 
 on:
-  push:
-    branches: [master]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-  pull_request:
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
+  schedule:
+    - cron: '17 9 * * 1'
   workflow_dispatch:
 
 concurrency:
