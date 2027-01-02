@@ -86,8 +86,13 @@ impl Planner for BasicPlanner {
         };
         // A remux copies the picture, Dolby Vision included.
         if matches!(decision, TranscodeDecision::Transcode { .. })
-            && let Some(reason) =
-                keeps_dolby_vision(metadata, self.config.transcode.dolby_vision, hdr_mode)
+            && let Some(reason) = keeps_dolby_vision(
+                metadata,
+                self.config.transcode.dolby_vision,
+                hdr_mode,
+                requested_codec,
+                &container,
+            )
         {
             decision = TranscodeDecision::Skip { reason };
         }
@@ -310,7 +315,10 @@ fn keeps_dolby_vision(
     metadata: &MediaMetadata,
     mode: crate::config::DolbyVisionMode,
     hdr_mode: HdrMode,
+    codec: OutputCodec,
+    container: &str,
 ) -> Option<String> {
+    use crate::config::DolbyVisionMode::{Hdr10, Keep, Skip};
     let dolby_vision = metadata.dolby_vision?;
     let profile = dolby_vision
         .profile
@@ -318,8 +326,16 @@ fn keeps_dolby_vision(
     if !dolby_vision.has_fallback() {
         return Some(format!("dolby_vision_only|profile={profile}"));
     }
-    (mode == crate::config::DolbyVisionMode::Skip && hdr_mode == HdrMode::Preserve)
-        .then(|| format!("dolby_vision|profile={profile}"))
+    let lost = match mode {
+        Skip => true,
+        Keep => {
+            codec != OutputCodec::Av1
+                || container != "mkv"
+                || crate::media::dolby_vision::kept_compatibility(dolby_vision).is_none()
+        }
+        Hdr10 => false,
+    };
+    (lost && hdr_mode == HdrMode::Preserve).then(|| format!("dolby_vision|profile={profile}"))
 }
 
 fn skip_plan(
@@ -2139,7 +2155,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dolby_vision_film_is_converted_only_when_asked_and_possible() -> anyhow::Result<()> {
-        use crate::config::DolbyVisionMode::{Hdr10, Skip};
+        use crate::config::DolbyVisionMode::{Hdr10, Keep, Skip};
         use crate::media::pipeline::DolbyVision;
         let dv = |profile, compatibility| {
             Some(DolbyVision {
@@ -2161,6 +2177,11 @@ mod tests {
             (dv(5, Some(0)), Hdr10, Some("dolby_vision_only")),
             (dv(5, None), Hdr10, Some("dolby_vision_only")),
             (dv(5, Some(0)), Skip, Some("dolby_vision_only")),
+            (dv(7, Some(6)), Keep, None),
+            (dv(8, Some(1)), Keep, None),
+            (dv(8, Some(4)), Keep, None),
+            (dv(8, Some(2)), Keep, Some("dolby_vision")),
+            (dv(5, Some(0)), Keep, Some("dolby_vision_only")),
         ] {
             let mut config = config();
             config.transcode.dolby_vision = mode;

@@ -49,7 +49,7 @@ manual update guidance instead.
 | `output_codec` | string | `"av1"` | Target codec: `av1`, `hevc`, or `h264` |
 | `allow_fallback` | bool | `true` | Allow codec fallback when the requested codec is unavailable |
 | `hdr_mode` | string | `"preserve"` | Preserve HDR metadata or tonemap to SDR |
-| `dolby_vision` | string | `"skip"` | Films with Dolby Vision: `skip` leaves them alone, `hdr10` converts them and keeps only the HDR10 (or HLG, SDR) picture. Profile 5 has no such picture and is never converted. Without effect on other profiles when `hdr_mode` is `tonemap` |
+| `dolby_vision` | string | `"skip"` | Films with Dolby Vision: `skip` leaves them alone, `keep` converts them to AV1 in MKV and carries Dolby Vision over (as profile 10; the extra picture layer of a profile 7 Blu-ray is not kept; films that cannot keep it are left alone), `hdr10` converts them and keeps only the HDR10 (or HLG, SDR) picture. Profile 5 has no such picture and is never converted. Without effect on other profiles when `hdr_mode` is `tonemap` |
 | `tonemap_algorithm` | string | `"hable"` | HDR tonemapping algorithm |
 | `tonemap_peak` | float | `1000.0` | Tonemap peak luminance target |
 | `tonemap_desat` | float | `0.2` | Tonemap desaturation factor |

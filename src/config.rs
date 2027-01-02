@@ -583,15 +583,18 @@ impl TranscodeConfig {
 }
 
 /// What to do with a Dolby Vision film. The encoders in use drop the Dolby
-/// Vision part of the picture, so converting one loses it for good once the
-/// original is gone. Films with no other picture in them (profile 5) are left
-/// alone in either mode: their colours would be wrong.
+/// Vision part of the picture, so it is either carried over afterwards or lost
+/// for good once the original is gone. Films with no other picture in them
+/// (profile 5) are left alone in any mode: their colours would be wrong.
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DolbyVisionMode {
     /// Leave the film as it is.
     #[default]
     Skip,
+    /// Convert it to AV1 and carry Dolby Vision over. A film for which that is
+    /// not possible is left as it is.
+    Keep,
     /// Convert it and keep the HDR10 (or HLG, SDR) picture under it.
     Hdr10,
 }

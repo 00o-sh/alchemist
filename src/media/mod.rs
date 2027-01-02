@@ -1,4 +1,5 @@
 pub mod analyzer;
+pub mod dolby_vision;
 pub mod executor;
 pub mod ffmpeg;
 pub mod health;
